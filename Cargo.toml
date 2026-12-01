@@ -55,6 +55,8 @@ fs2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 libc.workspace = true
 plugin-api = { path = "crates/plugin-api" }
 plugin-host = { path = "crates/plugin-host", features = ["wasm"] }

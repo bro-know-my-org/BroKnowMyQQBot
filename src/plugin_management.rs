@@ -175,7 +175,7 @@ struct Operations {
 
 #[derive(Clone)]
 struct RuntimeState {
-    host: StaticPluginHost,
+    host: Arc<StaticPluginHost>,
     packages: BTreeMap<String, String>,
     restart_required: BTreeSet<String>,
     retained_packages: BTreeSet<std::path::PathBuf>,
@@ -227,7 +227,7 @@ impl PluginManager {
             status_revision: Arc::default(),
             store,
             runtime: Arc::new(RwLock::new(RuntimeState {
-                host,
+                host: Arc::new(host),
                 packages,
                 restart_required: BTreeSet::new(),
                 retained_packages: BTreeSet::new(),
@@ -244,6 +244,13 @@ impl PluginManager {
         self.runtime
             .read()
             .map(|state| state.clone())
+            .map_err(|_| ManagementError::Store)
+    }
+
+    pub(crate) fn webhook_host(&self) -> Result<Arc<StaticPluginHost>, ManagementError> {
+        self.runtime
+            .read()
+            .map(|state| state.host.clone())
             .map_err(|_| ManagementError::Store)
     }
 
@@ -511,8 +518,7 @@ impl PluginManager {
                     .map_err(|_| ManagementError::Lifecycle)?;
             }
         } else {
-            runtime
-                .host
+            Arc::make_mut(&mut runtime.host)
                 .register(
                     plugin,
                     instance_id,

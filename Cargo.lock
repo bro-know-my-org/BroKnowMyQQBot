@@ -298,6 +298,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "hyper",
+ "hyper-util",
  "libc",
  "plugin-api",
  "plugin-host",

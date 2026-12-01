@@ -279,6 +279,9 @@ impl BotConfig {
         if self.management.enabled {
             validate_management_config(&self.management)?;
         }
+        self.webhooks
+            .validate()
+            .map_err(ConfigError::InvalidValue)?;
         validate_listener_conflicts(self)?;
         crate::plugin_marketplace::validate_index_url(&self.plugins.marketplace_url)
             .map_err(ConfigError::InvalidValue)?;
@@ -496,6 +499,9 @@ fn validate_management_config(config: &ManagementConfig) -> Result<(), ConfigErr
 
 fn validate_listener_conflicts(config: &BotConfig) -> Result<(), ConfigError> {
     let mut listeners = Vec::new();
+    if config.webhooks.enabled() {
+        listeners.push(("webhooks.listen", Ok(config.webhooks.listen)));
+    }
     if config.management.enabled && !config.management.auto_port {
         listeners.push((
             "management.listen",

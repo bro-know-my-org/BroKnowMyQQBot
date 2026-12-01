@@ -15,6 +15,7 @@ pub(crate) struct BotConfig {
     pub(crate) onebot11: OneBot11Config,
     pub(crate) runtime: RuntimeConfig,
     pub(crate) management: ManagementConfig,
+    pub(crate) webhooks: crate::webhooks::Config,
     pub(crate) plugins: PluginsConfig,
     pub(crate) logging: LoggingConfig,
 }

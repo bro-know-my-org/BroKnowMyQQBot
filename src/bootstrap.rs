@@ -160,7 +160,7 @@ async fn start(
     tokio::pin!(signal);
     let runtime_result = supervise_runtime(
         runtime,
-        config.management,
+        (config.management, config.webhooks),
         observer,
         manager,
         live_logs,
@@ -270,7 +270,7 @@ async fn discover_browser_executor() -> Option<InstalledBrowserExecutor> {
 
 async fn supervise_runtime(
     runtime: Runtime,
-    management_config: ManagementConfig,
+    services: (ManagementConfig, crate::webhooks::Config),
     observer: RuntimeObserver,
     manager: PluginManager,
     live_logs: logging::live::LogBuffer,
@@ -281,17 +281,47 @@ async fn supervise_runtime(
     ),
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let (restart, mut signal) = control;
+    // Reserve the fixed Webhook port before the management service asks for an automatic port.
+    let webhook_listener = services.1.bind().await?;
     let (shutdown_handle, shutdown_signal) = shutdown_channel();
     let runtime_run = runtime.run(shutdown_signal.clone());
-    let management_run = management::serve(
-        management_config,
+    let management_service = management::serve(
+        services.0,
         observer,
-        manager,
+        manager.clone(),
         live_logs,
-        shutdown_signal,
+        shutdown_signal.clone(),
         shutdown_timeout,
         restart.clone(),
     );
+    let webhook_service = Box::pin(crate::webhooks::serve(
+        services.1,
+        webhook_listener,
+        manager,
+        shutdown_signal,
+        shutdown_timeout,
+    ));
+    let management_run = async {
+        let (management, webhooks) = tokio::join!(
+            async {
+                let result = management_service.await;
+                if result.is_err() {
+                    shutdown_handle.shutdown();
+                }
+                result
+            },
+            async {
+                let result = webhook_service.await;
+                if result.is_err() {
+                    shutdown_handle.shutdown();
+                }
+                result
+            },
+        );
+        management?;
+        webhooks?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
     tokio::pin!(runtime_run);
     tokio::pin!(management_run);
     let mut restarting = false;
@@ -328,9 +358,7 @@ async fn supervise_runtime(
         warn!(error = %management_error, "management service also failed during runtime shutdown");
     }
     if runtime_result.is_ok() {
-        if let Err(error) = management_result {
-            return Err(error.into());
-        }
+        management_result?;
     }
     runtime_result?;
     Ok(restarting)

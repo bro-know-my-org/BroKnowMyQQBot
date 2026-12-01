@@ -1,5 +1,5 @@
 //! Explicit, supervised operations; HTTP cancellation never cancels a write.
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use plugin_host::FailedDeliveryPage;
 use serde::Serialize;
@@ -73,7 +73,9 @@ impl PluginManager {
         let installation = self.current(id, expected).await?;
         let mut runtime = self.snapshot()?;
         if runtime.host.instance_manifest(id).is_some() {
-            let retired = runtime.host.unregister_instance(id).await;
+            let retired = Arc::make_mut(&mut runtime.host)
+                .unregister_instance(id)
+                .await;
             // Detachment is irreversible even if a concurrent CLI edit makes
             // the subsequent database CAS fail. Keep that boundary visible.
             self.runtime

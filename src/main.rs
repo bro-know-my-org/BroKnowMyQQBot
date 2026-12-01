@@ -18,6 +18,7 @@ mod plugins;
 mod restart;
 mod restore;
 mod version;
+mod webhooks;
 
 use std::process::ExitCode;
 

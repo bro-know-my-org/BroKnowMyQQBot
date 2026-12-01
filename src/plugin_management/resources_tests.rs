@@ -259,7 +259,7 @@ async fn saved_package_mismatch_is_readonly_and_legacy_plugins_keep_config_only(
     .unwrap();
     {
         let mut runtime = manager.runtime.write().unwrap();
-        runtime.host = host;
+        runtime.host = std::sync::Arc::new(host);
         runtime
             .packages
             .insert(id.clone(), "previous-package-hash".into());

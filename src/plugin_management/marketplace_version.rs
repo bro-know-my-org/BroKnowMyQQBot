@@ -167,7 +167,7 @@ mod tests {
             InstallOrigin::Marketplace,
         ));
         assert!(futures_util::poll!(operation.as_mut()).is_pending());
-        manager.runtime.write().unwrap().host = host;
+        manager.runtime.write().unwrap().host = Arc::new(host);
         drop(write);
         assert!(matches!(
             operation.await,

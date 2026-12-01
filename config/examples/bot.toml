@@ -45,6 +45,16 @@ auto_port = false # true lets the OS choose a free port; startup prints the actu
 auth = "token" # "none" skips login for local development; CLI: bkmqb run --management-auth none
 session_cookie_secure = false # set true when accessing through an HTTPS reverse proxy
 
+# Plugin-declared webhook ingress. Add a binding to start the loopback listener.
+# [webhooks]
+# listen = "127.0.0.1:52744"
+#
+# [webhooks.entries.deploy]
+# instance_id = "dev.bkm.webhook-notify/default"
+# hook_id = "incoming"
+# adapter_id = "qq-official-main"
+# token_env = "BKMQB_WEBHOOK_TOKEN_DEPLOY" # Value goes in the secrets environment.
+
 [plugins]
 database = "data/plugins.db"
 # installations = "config/plugins.toml"
