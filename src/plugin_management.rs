@@ -142,6 +142,8 @@ pub(crate) struct PluginView {
     editable: bool,
     config: BTreeMap<String, Value>,
     schema: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    webhooks: Vec<plugin_api::WebhookDeclaration>,
     requested_permissions: Vec<String>,
     granted_permissions: Vec<String>,
     updated_at_ms: i64,
@@ -584,6 +586,7 @@ fn readonly_view(snapshot: &PluginInstanceSnapshot) -> Result<PluginView, Manage
         editable: false,
         config: snapshot.config.clone(),
         schema: snapshot.schema.clone(),
+        webhooks: snapshot.manifest.webhooks.clone(),
         requested_permissions: snapshot
             .manifest
             .requested_capabilities()
@@ -606,7 +609,10 @@ async fn managed_view(
     view.restart_required = restart_required(installation, snapshot, runtime);
     view.pending |= view.restart_required;
     match checked_package(installation).await {
-        Ok(package) => view.schema = package.config_schema().cloned(),
+        Ok(package) => {
+            view.schema = package.config_schema().cloned();
+            view.webhooks.clone_from(&package.manifest().webhooks);
+        }
         Err(error) => view.error = Some(error.to_string()),
     }
     if crate::plugins::is_reserved_bundled_instance_id(&installation.instance_id)
@@ -671,6 +677,7 @@ fn installed_view(
         editable: true,
         config: item.config.clone(),
         schema: None,
+        webhooks: Vec::new(),
         requested_permissions: item.requested_permissions.clone(),
         granted_permissions: item.granted_permissions.clone(),
         updated_at_ms: item.updated_at_ms,

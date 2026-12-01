@@ -29,6 +29,7 @@ impl PluginManager {
                 editable: false,
                 config: p.config,
                 schema: p.schema,
+                webhooks: p.webhooks,
                 requested_permissions: p.requested_permissions.clone(),
                 granted_permissions: if p.loaded {
                     p.requested_permissions

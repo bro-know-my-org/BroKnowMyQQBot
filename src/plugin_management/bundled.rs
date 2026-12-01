@@ -28,6 +28,8 @@ pub(super) struct BundledView {
     pub(super) enabled: bool,
     pub(super) config: BTreeMap<String, Value>,
     pub(super) schema: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) webhooks: Vec<plugin_api::WebhookDeclaration>,
     pub(super) requested_permissions: Vec<String>,
     pub(super) loaded: bool,
     pub(super) runtime_state: &'static str,
@@ -88,6 +90,7 @@ impl PluginManager {
                 name: metadata.name.clone(),
                 description: metadata.description.clone(),
                 version: manifest.version.clone(),
+                webhooks: manifest.webhooks.clone(),
                 diagnostic: super::super::plugins::is_diagnostic_bundled(definition.key),
                 enabled,
                 config,

@@ -43,6 +43,13 @@ function operate(action: 'uninstall' | 'recover') {
         <p v-if="plugin.restart_required" class="notice">已保存状态需要重启 Bot 后才能加载；实际加载版本和运行状态以上方快照为准。</p>
         <p class="hint">{{ plugin.pending ? "已保存的设置尚未应用到运行时。" : "没有待应用的设置更改。" }}</p>
         <section class="detail-section"><h2>插件信息</h2><dl><dt>插件 ID</dt><dd>{{ plugin.plugin_id }}</dd><dt>实例 ID</dt><dd>{{ plugin.instance_id }}</dd><dt>来源</dt><dd>{{ plugin.source }}</dd><dt>信任级别</dt><dd>{{ plugin.trust_level }}</dd><dt>签名</dt><dd>{{ plugin.signature_status === "unsigned" ? "未签名" : plugin.signature_status === "n/a" ? "不适用" : plugin.signature_status || "未知" }}</dd><dt>更新时间</dt><dd>{{ plugin.updated_at_ms > 0 ? new Date(plugin.updated_at_ms).toLocaleString("zh-CN") : "未提供" }}</dd></dl></section>
+        <section v-if="plugin.webhooks?.length" class="detail-section">
+          <h2>Webhook 接收点</h2>
+          <p class="hint">{{ plugin.saved_version ? '以下接收点由已保存的插件版本声明。' : '以下接收点由当前加载的插件版本声明。' }}启用插件后，在 Bot 的 TOML 中绑定入口并指定适配器和 Token 环境变量，再重启 Bot。</p>
+          <dl><template v-for="hook in plugin.webhooks" :key="hook.id">
+            <dt><code>{{ hook.id }}</code></dt><dd>{{ hook.method }} · {{ hook.content_type }}</dd>
+          </template></dl>
+        </section>
         <PluginPermissions :plugin="plugin" :request="request" :busy="busy || conflict" @dirty="permissionsDirty = $event" @busy="$emit('busy', $event)" @updated="$emit('updated', $event)" @uncertain="$emit('uncertain')" />
         <FailedDeliveries :request="request" :instance-id="plugin.instance_id" :revision="plugin.updated_at_ms" :busy="busy" />
         <section v-if="plugin.editable" class="detail-section"><h2>实例运维</h2><p class="hint">卸载默认保留私有数据。恢复只准备下次重启重试，不会立即重放投递。</p><div class="actions"><button id="recover-plugin" type="button" :disabled="busy || conflict || dirty" @click="operate('recover')">显式恢复并等待重启</button><button id="uninstall-plugin" type="button" :disabled="busy || conflict || dirty" @click="operate('uninstall')">卸载插件（保留数据）</button></div></section>

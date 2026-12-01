@@ -111,6 +111,18 @@ beforeEach(() => {
 });
 afterEach(() => { app?.unmount(); document.body.replaceChildren(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+it.each([true, false])('插件总览按声明展示 Webhook 接收点（存在 %s）', async declared => {
+  if (declared) plugins = [fixture({ webhooks: [{ id: 'incoming', method: 'POST', content_type: 'application/json' }] })];
+  await login(pluginRoute('sample', 'overview'));
+  const section = [...document.querySelectorAll('.detail-section')].find(node => node.querySelector('h2')?.textContent === 'Webhook 接收点');
+  if (declared) {
+    expect(section?.querySelector('dt')?.textContent).toBe('incoming');
+    expect(section?.querySelector('dd')?.textContent).toContain('POST · application/json');
+  } else {
+    expect(section).toBeUndefined();
+  }
+});
+
 describe('浏览器管理会话', () => {
   it('重新挂载时通过 Cookie 恢复登录和目标路由，不重复提交 Token', async () => {
     await login(); app.unmount(); document.body.replaceChildren(); requests.length = 0;

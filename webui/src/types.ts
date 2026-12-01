@@ -9,6 +9,7 @@ export interface PluginView extends VersionStatus {
   source: string; trust_level: string; signature_status: string; enabled: boolean;
   runtime_state: 'ready' | 'stopped' | 'disabled' | 'not_loaded' | 'draining';
   editable: boolean; config: Config; schema: Config | null;
+  webhooks?: { id: string; method: string; content_type: string }[];
   requested_permissions: string[]; granted_permissions: string[];
   updated_at_ms: number; pending: boolean; error: string | null;
 }

@@ -699,9 +699,30 @@ async fn startup_provenance_uses_the_loaded_package_even_if_the_installation_rec
     use std::io::{Cursor, Write as _};
     use zip::{ZipWriter, write::SimpleFileOptions};
     let fixture = Fixture::new(true);
+    let package = checked_package(&fixture.installation).await.unwrap();
+    let webhook_manifest = |hook_id: &str| {
+        let mut manifest = package.manifest().clone();
+        manifest.protocol = ">=1.8,<2.0".to_owned();
+        manifest.subscriptions.push(plugin_api::Subscription {
+            id: "hook-test".to_owned(),
+            event: plugin_api::WEBHOOK_RECEIVED.to_owned(),
+            priority: 0,
+            scopes: BTreeSet::new(),
+        });
+        manifest.webhooks.push(plugin_api::WebhookDeclaration {
+            id: hook_id.to_owned(),
+            method: "POST".to_owned(),
+            content_type: "application/json".to_owned(),
+        });
+        manifest
+    };
     let mut host = StaticPluginHost::new(fixture.store.clone());
     host.register(
-        checked_plugin(&fixture.installation).await.unwrap(),
+        Arc::new(RejectingPlugin {
+            manifest: webhook_manifest("loaded-hook"),
+            pause: None,
+            stop: false,
+        }),
         &fixture.installation.instance_id,
         BTreeMap::new(),
         fixture
@@ -717,13 +738,17 @@ async fn startup_provenance_uses_the_loaded_package_even_if_the_installation_rec
         fixture.installation.instance_id.clone(),
         fixture.installation.package_sha256.clone(),
     )]);
-    let package = checked_package(&fixture.installation).await.unwrap();
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in package.files() {
         archive
             .start_file(name, SimpleFileOptions::default())
             .unwrap();
-        archive.write_all(bytes).unwrap();
+        if name == "plugin.toml" {
+            let manifest = toml::to_string(&webhook_manifest("saved-hook")).unwrap();
+            archive.write_all(manifest.as_bytes()).unwrap();
+        } else {
+            archive.write_all(bytes).unwrap();
+        }
     }
     archive
         .start_file("extra.txt", SimpleFileOptions::default())
@@ -745,6 +770,8 @@ async fn startup_provenance_uses_the_loaded_package_even_if_the_installation_rec
     let manager = PluginManager::new(host, fixture.store.clone(), loaded, BTreeSet::new());
     let view = manager.view(&record.instance_id).await.unwrap();
     assert!(view.editable);
+    assert_eq!(view.webhooks.len(), 1);
+    assert_eq!(view.webhooks[0].id, "saved-hook");
     assert!(
         view.restart_required,
         "same version with different package is pending"
