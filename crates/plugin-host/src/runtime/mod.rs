@@ -15,10 +15,12 @@ mod resources;
 #[cfg(test)]
 mod upgrade_tests;
 mod validation;
+mod webhook;
 
 use management::LifecycleTransition;
 pub use management::{PluginInstanceSnapshot, PluginInstanceStatus};
 pub use resources::{PluginManagementLease, invoke_management};
+pub use webhook::WebhookDelivery;
 
 use command::{action_status_name, execute_context_command, failed_completion};
 use validation::{
@@ -81,6 +83,12 @@ type ScheduleWorkers = HashMap<(String, String), AbortHandle>;
 
 #[derive(Debug, Error)]
 pub enum PluginHostError {
+    #[error("webhook binding has no ready plugin or adapter")]
+    WebhookUnavailable,
+    #[error("webhook body is nested too deeply")]
+    WebhookBodyTooDeep,
+    #[error("webhook instance is changing configuration")]
+    WebhookBusy,
     #[error("plugin manifest is invalid: {0}")]
     Manifest(String),
     #[error("plugin instance `{0}` is already registered")]
@@ -919,7 +927,7 @@ impl StaticPluginHost {
         caller_authority: CallerAuthority,
     ) -> Result<bool, PluginHostError> {
         let (stop, completions) = self
-            .deliver_single_with_retry(plugin, origin, envelope, &caller_authority)
+            .deliver_single_with_retry(plugin, origin, envelope, &caller_authority, None)
             .await?;
         if let Err(error) = self
             .deliver_action_completions(plugin, origin, completions, &caller_authority)
@@ -945,7 +953,7 @@ impl StaticPluginHost {
         let mut queue = completions;
         while let Some(envelope) = queue.pop_front() {
             let (_, nested) = self
-                .deliver_single_with_retry(plugin, origin, envelope, caller_authority)
+                .deliver_single_with_retry(plugin, origin, envelope, caller_authority, None)
                 .await?;
             queue.extend(nested);
             if plugin.state()? == PluginInstanceState::Disabled {
@@ -962,7 +970,16 @@ impl StaticPluginHost {
         origin: ExecutionOrigin<'_>,
         mut envelope: PluginEventEnvelope,
         caller_authority: &CallerAuthority,
+        mut claim: Option<&mut Option<PluginEventEnvelope>>,
     ) -> Result<(bool, VecDeque<PluginEventEnvelope>), PluginHostError> {
+        if matches!(origin, ExecutionOrigin::Recovered(saved)
+            if saved.webhook && (!self.webhook_adapter_valid(&envelope, saved)
+                || plugin.priority_for(&envelope.event_type, None).is_none()))
+        {
+            self.store
+                .retire_delivery(&plugin.instance_id, &envelope.event_id, now_ms())?;
+            return Ok((false, VecDeque::new()));
+        }
         if self.store.circuit_open(&plugin.instance_id)? {
             plugin.set_state(PluginInstanceState::Disabled)?;
             self.assets.remove_instance(&plugin.instance_id);
@@ -974,11 +991,8 @@ impl StaticPluginHost {
                 _ => None,
             };
             let Some(deadline) = deadline else {
-                self.store.retire_callback_delivery(
-                    &plugin.instance_id,
-                    &envelope.event_id,
-                    now_ms(),
-                )?;
+                self.store
+                    .retire_delivery(&plugin.instance_id, &envelope.event_id, now_ms())?;
                 return Ok((false, VecDeque::new()));
             };
             Some(deadline)
@@ -987,11 +1001,8 @@ impl StaticPluginHost {
         };
         loop {
             if button_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-                self.store.retire_callback_delivery(
-                    &plugin.instance_id,
-                    &envelope.event_id,
-                    now_ms(),
-                )?;
+                self.store
+                    .retire_delivery(&plugin.instance_id, &envelope.event_id, now_ms())?;
                 return Ok((false, VecDeque::new()));
             }
             envelope.delivery_id = Uuid::new_v4().to_string();
@@ -1023,6 +1034,9 @@ impl StaticPluginHost {
             else {
                 return Ok((false, VecDeque::new()));
             };
+            if let Some(claim) = claim.as_deref_mut() {
+                *claim = Some(delivery.envelope);
+            }
             let span = observation::invocation_span(plugin, &envelope);
             let started = std::time::Instant::now();
             let result = async {
@@ -1088,12 +1102,15 @@ impl StaticPluginHost {
                     if button_deadline
                         .is_some_and(|deadline| deadline <= tokio::time::Instant::now()) =>
                 {
-                    self.store.retire_callback_delivery(
+                    self.store.retire_delivery(
                         &plugin.instance_id,
                         &envelope.event_id,
                         now_ms(),
                     )?;
                     return Ok((false, VecDeque::new()));
+                }
+                Err(PluginHostError::Store(error)) if claim.is_some() && error.is_transient() => {
+                    return Err(error.into());
                 }
                 Err(error) => {
                     let Some(delay_ms) =
@@ -1333,12 +1350,12 @@ impl StaticPluginHost {
             .pending_deliveries(&plugin.instance_id, i64::MAX)?;
         pending.sort_by_key(|delivery| (delivery.next_attempt_ms, delivery.event_id.clone()));
         for pending in pending {
-            if pending.envelope.event_type == plugin_api::QQ_BUTTON_CLICKED {
-                self.store.retire_callback_delivery(
-                    &plugin.instance_id,
-                    &pending.event_id,
-                    now_ms(),
-                )?;
+            if pending.envelope.event_type == plugin_api::QQ_BUTTON_CLICKED
+                || (pending.envelope.event_type == plugin_api::WEBHOOK_RECEIVED
+                    && !self.webhook_origin_valid(plugin, &pending.envelope, &pending.origin))
+            {
+                self.store
+                    .retire_delivery(&plugin.instance_id, &pending.event_id, now_ms())?;
                 continue;
             }
             let recovery_wait_ms = u64::try_from(pending.next_attempt_ms.saturating_sub(now_ms()))
@@ -2199,6 +2216,7 @@ impl<'a> ExecutionOrigin<'a> {
                 reply_target: context.reply_target().cloned(),
                 source_message_id: context.source_message_id().map(str::to_owned),
                 button_callback: context.button_interaction().is_some(),
+                webhook: false,
             },
             Self::Scheduled { adapter_id } => OutboxOrigin {
                 source_event_id: source_event_id.to_owned(),
@@ -2207,8 +2225,12 @@ impl<'a> ExecutionOrigin<'a> {
                 reply_target: None,
                 source_message_id: None,
                 button_callback: false,
+                webhook: false,
             },
-            Self::Recovered(origin) => origin.clone(),
+            Self::Recovered(origin) => OutboxOrigin {
+                source_event_id: source_event_id.to_owned(),
+                ..origin.clone()
+            },
         }
     }
 }
@@ -3525,6 +3547,7 @@ mod tests {
             }),
             source_message_id: Some("message-1".to_owned()),
             button_callback: false,
+            webhook: false,
         };
         store
             .begin_delivery(instance_id, &source_event, &origin, 1)
@@ -3593,6 +3616,63 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_completion_recovery_checks_platform_and_current_subscription() {
+        for (platform, subscribes, expected) in [
+            ("onebot.11", true, 0),
+            ("qq.official", false, 0),
+            ("qq.official", true, 1),
+        ] {
+            let store = PluginStore::in_memory().unwrap();
+            let instance = "dev.bkm.ping/webhook-recovery";
+            let event = PluginEventEnvelope {
+                protocol_version: BPP_VERSION.to_owned(),
+                event_id: "action/invocation/send".to_owned(),
+                delivery_id: "delivery".to_owned(),
+                invocation_id: "invocation".to_owned(),
+                occurred_at_ms: None,
+                received_at_ms: 1,
+                adapter_id: "mock".to_owned(),
+                event_type: "action.completed".to_owned(),
+                trace_id: None,
+                payload: json!({}),
+                extensions: Vec::new(),
+            };
+            let origin = OutboxOrigin {
+                platform: Some(platform.to_owned()),
+                webhook: true,
+                ..origin_for_test(&event.event_id)
+            };
+            store
+                .enqueue_delivery(instance, &event, &origin, 1)
+                .unwrap();
+            let mut manifest = PingPlugin::default().manifest().clone();
+            if subscribes {
+                manifest.subscriptions[0].event = "action.completed".to_owned();
+                manifest.subscriptions[0].scopes.clear();
+            }
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let plugin = Arc::new(CompletionRecoveryPlugin {
+                manifest,
+                events: events.clone(),
+            });
+            let mut host =
+                StaticPluginHost::new(store.clone()).with_adapter(Arc::new(RecoveryAdapter {
+                    id: AdapterId::new("mock"),
+                }));
+            host.register_trusted(plugin, instance, BTreeMap::new())
+                .await
+                .unwrap();
+            assert_eq!(events.lock().unwrap().len(), expected, "{platform}");
+            assert!(
+                store
+                    .pending_deliveries(instance, i64::MAX)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[tokio::test]
@@ -3693,6 +3773,7 @@ mod tests {
                 }),
                 source_message_id: Some("source-message".to_owned()),
                 button_callback: false,
+                webhook: false,
             };
             store
                 .enqueue_delivery(instance_id, &envelope, &origin, 0)
@@ -3901,6 +3982,7 @@ mod tests {
             reply_target: None,
             source_message_id: None,
             button_callback: false,
+            webhook: false,
         }
     }
 }

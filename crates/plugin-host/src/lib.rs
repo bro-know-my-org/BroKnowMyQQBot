@@ -20,7 +20,7 @@ pub use package::{MAX_PLUGIN_PACKAGE_BYTES, PluginPackageError, ValidatedPluginP
 pub use runtime::{
     PluginHostError, PluginInstanceSnapshot, PluginInstanceState, PluginInstanceStatus,
     PluginManagementLease, StaticPluginHost, TrustedAuthorityProvider, TrustedPlatformQuery,
-    TrustedPluginCapabilities, invoke_management, validate_plugin_config,
+    TrustedPluginCapabilities, WebhookDelivery, invoke_management, validate_plugin_config,
 };
 pub use storage::{
     CommitOptions, DeadLetter, FailedDelivery, FailedDeliveryPage, LogicalArchive,

@@ -59,6 +59,8 @@ pub enum StoreError {
     InvalidLogicalSnapshot,
     #[error("plugin delivery is no longer owned by this invocation")]
     StaleDelivery,
+    #[error("webhook event ID belongs to another delivery type")]
+    WebhookEventConflict,
 }
 
 impl<T> From<std::sync::TryLockError<T>> for StoreError {
@@ -66,6 +68,24 @@ impl<T> From<std::sync::TryLockError<T>> for StoreError {
         match error {
             std::sync::TryLockError::WouldBlock => Self::StatusBusy,
             std::sync::TryLockError::Poisoned(_) => Self::Poisoned,
+        }
+    }
+}
+
+impl StoreError {
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::StatusBusy => true,
+            Self::Sqlite(error) => matches!(
+                error.sqlite_error_code(),
+                Some(
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::SystemIoFailure
+                        | rusqlite::ErrorCode::DiskFull
+                )
+            ),
+            _ => false,
         }
     }
 }
@@ -80,6 +100,8 @@ pub struct OutboxOrigin {
     pub source_message_id: Option<String>,
     #[serde(default)]
     pub button_callback: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webhook: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +151,12 @@ pub(crate) struct PendingDelivery {
     pub next_attempt_ms: i64,
     pub envelope: PluginEventEnvelope,
     pub origin: OutboxOrigin,
+}
+
+pub(crate) struct WebhookWake {
+    pub envelope: PluginEventEnvelope,
+    pub origin: OutboxOrigin,
+    pub claimed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -908,9 +936,9 @@ impl PluginStore {
         envelope: &PluginEventEnvelope,
         origin: &OutboxOrigin,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let connection = self.connection.lock().map_err(|_| StoreError::Poisoned)?;
-        connection.execute(
+        let inserted = connection.execute(
             "INSERT OR IGNORE INTO plugin_deliveries
                 (instance_id, event_id, delivery_id, invocation_id, attempt, envelope, origin,
                  status, next_attempt_ms, last_error, updated_at_ms)
@@ -926,7 +954,7 @@ impl PluginStore {
                 now_ms,
             ],
         )?;
-        Ok(())
+        Ok(inserted == 1)
     }
 
     pub(crate) fn requeue_running_deliveries(
@@ -943,7 +971,7 @@ impl PluginStore {
         Ok(())
     }
 
-    pub(crate) fn retire_callback_delivery(
+    pub(crate) fn retire_delivery(
         &self,
         instance_id: &str,
         event_id: &str,
@@ -955,6 +983,68 @@ impl PluginStore {
             params![now_ms, instance_id, event_id],
         )?;
         Ok(())
+    }
+
+    // Reuse the original payload and origin when an HTTP retry wakes a pending event.
+    pub(crate) fn pending_webhook(
+        &self,
+        instance_id: &str,
+        event_id: &str,
+        now: i64,
+    ) -> Result<Option<WebhookWake>, StoreError> {
+        let connection = self.connection.lock().map_err(|_| StoreError::Poisoned)?;
+        let row: Option<(String, i64, PluginEventEnvelope, OutboxOrigin)> = connection
+            .query_row(
+                "SELECT status, next_attempt_ms, envelope, origin FROM plugin_deliveries
+             WHERE instance_id = ? AND event_id = ?",
+                params![instance_id, event_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        decode_json_column(row, 2)?,
+                        decode_json_column(row, 3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, next_attempt, envelope, origin)) = row else {
+            return Ok(None);
+        };
+        if envelope.event_type != plugin_api::WEBHOOK_RECEIVED {
+            return Err(StoreError::WebhookEventConflict);
+        }
+        let claimed = matches!(status.as_str(), "running" | "committed");
+        Ok(
+            (claimed || (status == "pending" && next_attempt <= now)).then_some(WebhookWake {
+                envelope,
+                origin,
+                claimed,
+            }),
+        )
+    }
+
+    pub(crate) fn reconcile_webhook_claim(
+        &self,
+        instance_id: &str,
+        claim: &PluginEventEnvelope,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let connection = self.connection.lock().map_err(|_| StoreError::Poisoned)?;
+        connection.execute(
+            "UPDATE plugin_deliveries SET status = 'pending', next_attempt_ms = ?, updated_at_ms = ?
+             WHERE instance_id = ? AND event_id = ? AND delivery_id = ? AND status = 'running'",
+            params![now, now, instance_id, claim.event_id, claim.delivery_id],
+        )?;
+        Ok(connection
+            .query_row(
+                "SELECT 1 FROM plugin_deliveries
+             WHERE instance_id = ? AND event_id = ? AND delivery_id = ? AND status = 'committed'",
+                params![instance_id, claim.event_id, claim.delivery_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub(crate) fn pending_deliveries(
@@ -1803,6 +1893,7 @@ mod tests {
             }),
             source_message_id: Some("message-1".to_owned()),
             button_callback: false,
+            webhook: false,
         }
     }
 
@@ -1820,6 +1911,58 @@ mod tests {
             payload: json!({"text":"/ping"}),
             extensions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn webhook_wakeup_preserves_a_pending_event_of_another_type() {
+        let store = PluginStore::in_memory().unwrap();
+        let message = envelope("event", "delivery", "invocation");
+        assert!(
+            store
+                .enqueue_delivery("instance", &message, &origin(), 1)
+                .unwrap()
+        );
+        assert!(matches!(
+            store.pending_webhook("instance", "event", 1),
+            Err(StoreError::WebhookEventConflict)
+        ));
+        let pending = store.pending_deliveries("instance", 1).unwrap();
+        assert_eq!(pending[0].envelope, message);
+    }
+
+    #[test]
+    fn webhook_claim_reconciliation_keeps_a_different_attempt_running() {
+        let store = PluginStore::in_memory().unwrap();
+        let first = envelope("event", "first", "invocation-1");
+        let other = envelope("event", "other", "invocation-2");
+        assert!(
+            store
+                .begin_delivery("instance", &first, &origin(), 1)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !store
+                .reconcile_webhook_claim("instance", &other, 1)
+                .unwrap()
+        );
+        assert!(
+            store
+                .begin_delivery("instance", &other, &origin(), 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .reconcile_webhook_claim("instance", &first, 1)
+                .unwrap()
+        );
+        assert!(
+            store
+                .begin_delivery("instance", &other, &origin(), 1)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

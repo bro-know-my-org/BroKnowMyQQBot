@@ -895,6 +895,7 @@ mod tests {
             reply_target: None,
             source_message_id: None,
             button_callback: false,
+            webhook: false,
         };
         let result = execute_context_command(
             ExecutionOrigin::Recovered(&origin),
