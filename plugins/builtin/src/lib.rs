@@ -53,6 +53,7 @@ fn message_plugin_manifest(
         state_version: 1,
         entry: "component.wasm".to_owned(),
         runtime: PluginRuntimeConfig::default(),
+        webhooks: Vec::new(),
         subscriptions: vec![Subscription {
             id: "messages".to_owned(),
             event: "message.created".to_owned(),

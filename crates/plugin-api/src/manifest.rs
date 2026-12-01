@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use url::Host;
 
-use crate::{BPP_VERSION, PluginId};
+use crate::{BPP_VERSION, PluginId, WEBHOOK_RECEIVED};
 
 const MAX_PLUGIN_TIMEOUT_MS: u64 = 30_000;
 const MAX_PLUGIN_MEMORY_MB: u32 = 256;
@@ -35,6 +35,8 @@ pub struct PluginManifest {
     pub runtime: PluginRuntimeConfig,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<WebhookDeclaration>,
     #[serde(default)]
     pub commands: Vec<CommandDeclaration>,
     #[serde(default)]
@@ -100,6 +102,7 @@ impl PluginManifest {
         {
             return Err(ManifestError::FeatureRequiresProtocol17);
         }
+        self.validate_webhooks(&requirement)?;
         if self.runtime.max_concurrency == 0 {
             return Err(ManifestError::ZeroConcurrency);
         }
@@ -152,6 +155,35 @@ impl PluginManifest {
         validate_http_permissions(&self.permissions.http)?;
         for permission in &self.permissions.browser {
             permission.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_webhooks(&self, requirement: &VersionReq) -> Result<(), ManifestError> {
+        let mut subscriptions = self
+            .subscriptions
+            .iter()
+            .filter(|subscription| subscription.event == WEBHOOK_RECEIVED)
+            .peekable();
+        if self.webhooks.is_empty() && subscriptions.peek().is_none() {
+            return Ok(());
+        }
+        if (0..8).any(|minor| requirement_matches_bpp_minor(requirement, minor)) {
+            return Err(ManifestError::FeatureRequiresProtocol18);
+        }
+        let mut ids = BTreeSet::new();
+        if subscriptions.peek().is_none()
+            || subscriptions.any(|subscription| !subscription.scopes.is_empty())
+            || self.webhooks.is_empty()
+            || self.webhooks.len() > 16
+            || !self.webhooks.iter().all(|hook| {
+                is_valid_webhook_name(&hook.id)
+                    && ids.insert(&hook.id)
+                    && hook.method == "POST"
+                    && hook.content_type == "application/json"
+            })
+        {
+            return Err(ManifestError::InvalidWebhooks);
         }
         Ok(())
     }
@@ -309,6 +341,8 @@ struct LegacyPluginManifest {
     #[serde(default)]
     subscriptions: Vec<Subscription>,
     #[serde(default)]
+    webhooks: Vec<WebhookDeclaration>,
+    #[serde(default)]
     commands: Vec<CommandDeclaration>,
     #[serde(default)]
     permissions: PluginPermissions,
@@ -334,10 +368,29 @@ impl From<LegacyPluginManifest> for PluginManifest {
             entry: legacy.entry,
             runtime: legacy.runtime,
             subscriptions: legacy.subscriptions,
+            webhooks: legacy.webhooks,
             commands: legacy.commands,
             permissions: legacy.permissions,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookDeclaration {
+    pub id: String,
+    pub method: String,
+    pub content_type: String,
+}
+
+pub fn is_valid_webhook_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -818,6 +871,12 @@ pub enum StoragePermission {
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
+    #[error("webhook declarations require a protocol range that excludes versions before BPP 1.8")]
+    FeatureRequiresProtocol18,
+    #[error(
+        "webhooks require 1–16 unique lower-case IDs, POST application/json, and an unscoped webhook.received subscription"
+    )]
+    InvalidWebhooks,
     #[error(
         "QQ Markdown and button capabilities require a protocol range that excludes BPP versions before 1.7"
     )]

@@ -86,6 +86,7 @@ pub(super) fn probe_manifest(id: &str, name: &str, command: &str, storage: bool)
         state_version: 1,
         entry: "component.wasm".to_owned(),
         runtime: PluginRuntimeConfig::default(),
+        webhooks: Vec::new(),
         subscriptions: vec![Subscription {
             id: "messages".to_owned(),
             event: "message.created".to_owned(),

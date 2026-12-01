@@ -363,6 +363,7 @@ fn fixture_manifest(id: &str, name: &str, priority: i32, timeout_ms: u64) -> Plu
             scopes: BTreeSet::new(),
         }],
         commands: Vec::new(),
+        webhooks: Vec::new(),
         permissions: PluginPermissions::default(),
     }
 }

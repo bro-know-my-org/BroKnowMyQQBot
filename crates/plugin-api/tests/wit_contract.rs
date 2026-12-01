@@ -17,7 +17,7 @@ fn formal_wit_contract_parses_with_expected_identity() {
     assert_eq!(package.name.name, "plugin");
     assert_eq!(
         package.name.version.as_ref().map(ToString::to_string),
-        Some(plugin_api::BPP_VERSION.to_owned())
+        Some(plugin_api::BPP_WIT_VERSION.to_owned())
     );
     assert!(package.worlds.contains_key("plugin"));
     assert_management_contract(&resolve, package);
