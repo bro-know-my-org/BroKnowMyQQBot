@@ -1,6 +1,8 @@
 //! Optional HTTP ingress for Manifest-declared plugin Webhooks.
 
 mod listener;
+#[cfg(test)]
+mod tests;
 
 use std::{collections::BTreeMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
