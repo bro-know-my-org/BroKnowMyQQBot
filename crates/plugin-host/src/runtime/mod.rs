@@ -3340,6 +3340,44 @@ mod tests {
     }
 
     #[test]
+    fn transfers_require_base_grant_and_share_upload_response_budget() {
+        let mut plugin = plugin_without_grants();
+        let mut output = reply_output(Disposition::Continue);
+        plugin
+            .granted_capabilities
+            .extend(["http.download".into(), "http.upload".into()]);
+        for kind in ["http.download", "http.upload"] {
+            output.commands[0].kind = kind.into();
+            assert!(
+                validate_output(&plugin, &output, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("http.request")
+            );
+        }
+        plugin.granted_capabilities.insert("http.request".into());
+        output.commands[0].payload = json!({"asset_id":"a","url":"https://example.com","timeout_ms":1000,"max_response_bytes":70_000});
+        validate_output(&plugin, &output, false).unwrap();
+        output.commands[0].payload["headers"] = json!({"Content-Type":"a","content-type":"b"});
+        assert!(
+            validate_output(&plugin, &output, false)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate HTTP")
+        );
+        output.commands[0].payload["headers"] = json!({});
+        let mut second = output.commands[0].clone();
+        second.command_id = "second".into();
+        output.commands.push(second);
+        assert!(
+            validate_output(&plugin, &output, false)
+                .unwrap_err()
+                .to_string()
+                .contains("aggregate")
+        );
+    }
+
+    #[test]
     fn rejects_ungranted_capability() {
         let error = validate_output(
             &plugin_without_grants(),

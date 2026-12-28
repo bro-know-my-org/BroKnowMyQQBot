@@ -177,6 +177,37 @@ pub(super) fn validate_upgrade_commands(
     Ok(())
 }
 
+fn validate_transfer_command(
+    plugin: &RegisteredPlugin,
+    command: &plugin_api::PluginCommand,
+    upload_budget: &mut u64,
+) -> Result<(), &'static str> {
+    use serde::Deserialize as _;
+    if !plugin.granted_capabilities.contains("http.request") {
+        return Err("capability `http.request` is not granted");
+    }
+    let headers = if command.kind == "http.upload" {
+        let upload = plugin_api::HttpUpload::deserialize(&command.payload)
+            .map_err(|_| "invalid http.upload payload")?;
+        *upload_budget = upload_budget
+            .checked_sub(upload.max_response_bytes)
+            .ok_or("aggregate HTTP upload response limit exceeds 128 KiB")?;
+        upload.headers
+    } else {
+        plugin_api::HttpDownload::deserialize(&command.payload)
+            .map_err(|_| "invalid http.download payload")?
+            .headers
+    };
+    let mut names = BTreeSet::new();
+    if headers
+        .keys()
+        .any(|key| !names.insert(key.to_ascii_lowercase()))
+    {
+        return Err("duplicate HTTP transfer header");
+    }
+    Ok(())
+}
+
 pub(super) fn validate_output(
     plugin: &RegisteredPlugin,
     output: &HandlerOutput,
@@ -215,6 +246,8 @@ pub(super) fn validate_output(
     if output_size > MAX_OUTPUT_BYTES {
         return Err(invalid("output exceeds one MiB".to_owned()));
     }
+    // Upload responses are queued as JSON until the batch has finished.
+    let mut upload_budget = crate::http::MAX_UPLOAD_RESPONSE_BYTES;
     let mut command_ids = HashSet::new();
     for command in &output.commands {
         let trusted_platform_query = plugin
@@ -229,6 +262,8 @@ pub(super) fn validate_output(
                 | "media.send"
                 | "media.create"
                 | "http.request"
+                | "http.download"
+                | "http.upload"
                 | "browser.run"
                 | "schedule.create"
                 | "schedule.cancel"
@@ -256,6 +291,10 @@ pub(super) fn validate_output(
                 "capability `{}` is not granted",
                 command.kind
             )));
+        }
+        if matches!(command.kind.as_str(), "http.download" | "http.upload") {
+            validate_transfer_command(plugin, command, &mut upload_budget)
+                .map_err(|message| invalid(message.into()))?;
         }
         if command
             .deadline_ms

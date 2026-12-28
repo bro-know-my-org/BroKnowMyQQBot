@@ -40,6 +40,7 @@ impl AssetDigest {
 struct AssetRecord {
     instance_id: String,
     asset: StoredAsset,
+    upload_only: bool,
     accounted_bytes: usize,
     deadline: Instant,
 }
@@ -117,7 +118,7 @@ impl AssetStore {
     ) -> Result<AssetReference, AssetError> {
         self.preflight(instance_id, &mime_type, &data)?;
         let digest = AssetDigest::from_data(&data);
-        self.insert_prehashed(instance_id, mime_type, data, digest)
+        self.insert_prehashed(instance_id, mime_type, data, digest, false)
     }
 
     pub(crate) fn preflight(
@@ -143,6 +144,7 @@ impl AssetStore {
         mime_type: String,
         data: Vec<u8>,
         digest: AssetDigest,
+        upload_only: bool,
     ) -> Result<AssetReference, AssetError> {
         let accounted_bytes =
             validate_insert_request(self.limits.as_ref(), instance_id, &mime_type, &data)?;
@@ -162,6 +164,7 @@ impl AssetStore {
             asset_id.clone(),
             AssetRecord {
                 instance_id: instance_id.to_owned(),
+                upload_only,
                 asset: StoredAsset {
                     mime_type: mime_type.clone(),
                     data,
@@ -189,12 +192,31 @@ impl AssetStore {
     }
 
     pub fn get(&self, instance_id: &str, asset_id: &str) -> Result<StoredAsset, AssetError> {
+        self.lookup(instance_id, asset_id, false)
+    }
+
+    pub(crate) fn get_media(
+        &self,
+        instance_id: &str,
+        asset_id: &str,
+    ) -> Result<StoredAsset, AssetError> {
+        self.lookup(instance_id, asset_id, true)
+    }
+
+    fn lookup(
+        &self,
+        instance_id: &str,
+        asset_id: &str,
+        for_media: bool,
+    ) -> Result<StoredAsset, AssetError> {
         let mut state = self.inner.lock().map_err(|_| AssetError::Poisoned)?;
         purge_expired(&mut state, Instant::now());
         state
             .records
             .get(asset_id)
-            .filter(|record| record.instance_id == instance_id)
+            .filter(|record| {
+                record.instance_id == instance_id && !(for_media && record.upload_only)
+            })
             .map(|record| record.asset.clone())
             .ok_or(AssetError::NotFound)
     }
@@ -287,7 +309,7 @@ fn spawn_expiration_sweeper(inner: &Arc<Mutex<AssetState>>, ttl: Duration) {
     });
 }
 
-fn validate_mime_type(mime_type: &str) -> Result<(), AssetError> {
+pub(crate) fn validate_mime_type(mime_type: &str) -> Result<(), AssetError> {
     let Some((kind, subtype)) = mime_type.split_once('/') else {
         return Err(AssetError::InvalidMimeType);
     };

@@ -175,6 +175,98 @@ pub(super) async fn execute_context_command(
             };
             serde_json::to_value(result).map_err(|error| PluginError::Permanent(error.to_string()))
         }
+        "http.download" | "http.upload" => {
+            // At most 32 MiB of download bodies can be in flight across all instances.
+            static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            if !manifest.permissions.actions.contains(&command.kind)
+                || !granted_capabilities.contains(&command.kind)
+                || !granted_capabilities.contains("http.request")
+            {
+                return Err(PluginError::PermissionDenied(format!(
+                    "{} is not granted",
+                    command.kind
+                )));
+            }
+            let invalid = |_: serde_json::Error| {
+                PluginError::Permanent("invalid HTTP transfer payload".into())
+            };
+            let download = command.kind == "http.download";
+            let mut slot = None;
+            let mut upload = None;
+            let request = if download {
+                let r: plugin_api::HttpDownload =
+                    serde_json::from_value(command.payload.clone()).map_err(invalid)?;
+                slot =
+                    Some(DOWNLOADS.acquire().await.map_err(|_| {
+                        PluginError::ResourceExhausted("download unavailable".into())
+                    })?);
+                assets
+                    // The shortest valid MIME is three bytes. Recheck the exact cost after GET.
+                    .preflight(instance_id, "a/b", &[])
+                    .map_err(|e| PluginError::ResourceExhausted(e.to_string()))?;
+                HttpRequest {
+                    method: "GET".into(),
+                    url: r.url,
+                    headers: r.headers,
+                    body: None,
+                    timeout_ms: r.timeout_ms,
+                    max_response_bytes: r.max_response_bytes,
+                }
+            } else {
+                let r: plugin_api::HttpUpload =
+                    serde_json::from_value(command.payload.clone()).map_err(invalid)?;
+                let asset = assets
+                    .get(instance_id, &r.asset_id)
+                    .map_err(|e| PluginError::Permanent(e.to_string()))?;
+                upload = Some(asset.data);
+                let mut headers = r.headers;
+                if !headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.insert("content-type".into(), asset.mime_type);
+                }
+                HttpRequest {
+                    method: "POST".into(),
+                    url: r.url,
+                    headers,
+                    body: None,
+                    timeout_ms: r.timeout_ms,
+                    max_response_bytes: r.max_response_bytes,
+                }
+            };
+            let response = http_executor
+                .execute_transfer(
+                    &manifest.permissions.http,
+                    granted_capabilities,
+                    request,
+                    upload,
+                )
+                .await
+                .map_err(http_plugin_error)?;
+            if !download {
+                return serde_json::to_value(response)
+                    .map_err(|e| PluginError::Permanent(e.to_string()));
+            }
+            if !(200..300).contains(&response.status) {
+                return Err(PluginError::Permanent(format!(
+                    "HTTP download returned {}",
+                    response.status
+                )));
+            }
+            let mime = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value)
+                .and_then(|v| v.split(';').next())
+                .map(str::trim)
+                .filter(|mime| crate::assets::validate_mime_type(mime).is_ok())
+                .unwrap_or("application/octet-stream")
+                .to_ascii_lowercase();
+            let reference = store_artifact(assets, instance_id, mime, response.body, slot).await?;
+            serde_json::to_value(reference).map_err(|e| PluginError::Permanent(e.to_string()))
+        }
         "http.request" => {
             let request: HttpRequest = serde_json::from_value(command.payload.clone())
                 .map_err(|error| PluginError::Permanent(error.to_string()))?;
@@ -224,7 +316,7 @@ pub(super) async fn execute_context_command(
             let request: MediaReply = serde_json::from_value(command.payload.clone())
                 .map_err(|error| PluginError::Permanent(error.to_string()))?;
             let asset = assets
-                .get(instance_id, &request.asset_id)
+                .get_media(instance_id, &request.asset_id)
                 .map_err(|error| PluginError::Permanent(error.to_string()))?;
             let result = match origin {
                 ExecutionOrigin::Event(context) => context
@@ -308,7 +400,7 @@ pub(super) async fn execute_context_command(
             let request: MediaSend = serde_json::from_value(command.payload.clone())
                 .map_err(|error| PluginError::Permanent(error.to_string()))?;
             let asset = assets
-                .get(instance_id, &request.asset_id)
+                .get_media(instance_id, &request.asset_id)
                 .map_err(|error| PluginError::Permanent(error.to_string()))?;
             let adapter_id = match origin {
                 ExecutionOrigin::Event(context) => context.adapter_id().to_string(),
@@ -343,6 +435,27 @@ pub(super) async fn execute_context_command(
     }
 }
 
+async fn store_artifact(
+    assets: &AssetStore,
+    instance_id: &str,
+    mime_type: String,
+    data: Vec<u8>,
+    slot: Option<tokio::sync::SemaphorePermit<'static>>,
+) -> Result<plugin_api::AssetReference, PluginError> {
+    assets
+        .preflight(instance_id, &mime_type, &data)
+        .map_err(|error| PluginError::ResourceExhausted(error.to_string()))?;
+    let (data, digest, slot) = tokio::task::spawn_blocking(move || {
+        let digest = AssetDigest::from_data(&data);
+        (data, digest, slot)
+    })
+    .await
+    .map_err(|error| PluginError::Permanent(format!("asset hashing task failed: {error}")))?;
+    assets
+        .insert_prehashed(instance_id, mime_type, data, digest, slot.is_some())
+        .map_err(|e| PluginError::ResourceExhausted(e.to_string()))
+}
+
 async fn store_browser_execution(
     assets: &AssetStore,
     instance_id: &str,
@@ -352,20 +465,7 @@ async fn store_browser_execution(
     let mut references = Vec::with_capacity(artifacts.len());
     for artifact in artifacts {
         let (mime_type, data) = artifact.into_parts();
-        assets
-            .preflight(instance_id, &mime_type, &data)
-            .map_err(|error| PluginError::ResourceExhausted(error.to_string()))?;
-        let (data, digest) = tokio::task::spawn_blocking(move || {
-            let digest = AssetDigest::from_data(&data);
-            (data, digest)
-        })
-        .await
-        .map_err(|error| PluginError::Permanent(format!("asset hashing task failed: {error}")))?;
-        references.push(
-            assets
-                .insert_prehashed(instance_id, mime_type, data, digest)
-                .map_err(|error| PluginError::ResourceExhausted(error.to_string()))?,
-        );
+        references.push(store_artifact(assets, instance_id, mime_type, data, None).await?);
     }
     serde_json::to_value(plugin_api::BrowserRunResult {
         final_url,
@@ -768,6 +868,136 @@ mod tests {
             "#,
         )
         .unwrap()
+    }
+
+    struct TransferHttp;
+
+    #[async_trait::async_trait]
+    impl crate::HttpExecutor for TransferHttp {
+        async fn execute(
+            &self,
+            _: &[plugin_api::HttpPermission],
+            _: &BTreeSet<String>,
+            request: &plugin_api::HttpRequest,
+        ) -> Result<plugin_api::HttpResponse, crate::HttpExecutionError> {
+            let (status, body) = match request.method.as_str() {
+                "GET" => {
+                    assert!(request.body.is_none());
+                    (
+                        if request.url.ends_with("missing") {
+                            404
+                        } else {
+                            200
+                        },
+                        vec![0xff; 1_100_000],
+                    )
+                }
+                "POST" => {
+                    assert_eq!(
+                        request.url,
+                        "https://uploads.github.com/repos/a/b/releases/1/assets?name=a.png"
+                    );
+                    assert_eq!(request.headers["content-type"], "image/png");
+                    assert_eq!(request.body.as_ref().unwrap(), &vec![0xff; 1_100_000]);
+                    (201, br#"{"id":1}"#.to_vec())
+                }
+                _ => panic!("unexpected method"),
+            };
+            Ok(plugin_api::HttpResponse {
+                status,
+                body,
+                headers: BTreeMap::from([(
+                    "Content-Type".into(),
+                    "image/png; charset=binary".into(),
+                )]),
+                final_url: request.url.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn transfers_keep_binary_out_of_receipts_and_restrict_asset_access() {
+        let mut manifest = platform_query_manifest();
+        manifest.protocol = ">=1.9,<2".into();
+        manifest
+            .permissions
+            .actions
+            .extend(["http.download".into(), "http.upload".into()]);
+        for (host, method) in [("cdn.example.org", "GET"), ("uploads.github.com", "POST")] {
+            manifest.permissions.http.push(plugin_api::HttpPermission {
+                host: host.into(),
+                port: 443,
+                methods: BTreeSet::from([method.into()]),
+                path_prefixes: BTreeSet::from(["/".into()]),
+                credential: None,
+            });
+        }
+        manifest.validate().unwrap();
+        let assets = AssetStore::default();
+        let execute = |instance: &'static str, kind: &'static str, payload: Value, grant: bool| {
+            let manifest = &manifest;
+            let assets = &assets;
+            async move {
+                let command = PluginCommand {
+                    command_id: "transfer".into(),
+                    kind: kind.into(),
+                    payload,
+                    idempotency_key: None,
+                    deadline_ms: None,
+                };
+                execute_context_command(
+                    ExecutionOrigin::Scheduled {
+                        adapter_id: "unused",
+                    },
+                    "event",
+                    &command,
+                    &TransferHttp,
+                    &UnavailableBrowserExecutor,
+                    assets,
+                    instance,
+                    manifest,
+                    &if grant {
+                        manifest.requested_capabilities()
+                    } else {
+                        manifest.permissions.actions.clone()
+                    },
+                    &BTreeSet::new(),
+                    &BTreeMap::new(),
+                    None,
+                )
+                .await
+            }
+        };
+        let mut get = json!({"url":"https://cdn.example.org/image","timeout_ms":5000,"max_response_bytes":2_000_000});
+        let value = execute("a", "http.download", get.clone(), true)
+            .await
+            .unwrap();
+        assert!(value.to_string().len() < 512);
+        let asset: plugin_api::AssetReference = serde_json::from_value(value).unwrap();
+        assert_eq!(asset.size_bytes, 1_100_000);
+        assert!(assets.get_media("a", &asset.asset_id).is_err());
+        get["url"] = json!("https://cdn.example.org/missing");
+        assert!(execute("a", "http.download", get, true).await.is_err());
+        let post = json!({"asset_id":asset.asset_id,"url":"https://uploads.github.com/repos/a/b/releases/1/assets?name=a.png","timeout_ms":5000,"max_response_bytes":4096});
+        assert!(
+            execute("b", "http.upload", post.clone(), true)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            execute("a", "http.upload", post.clone(), false).await,
+            Err(PluginError::PermissionDenied(_))
+        ));
+        let response: plugin_api::HttpResponse = serde_json::from_value(
+            execute("a", "http.upload", post.clone(), true)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response.status, 201);
+        assert_eq!(response.body, br#"{"id":1}"#);
+        assets.remove_instance("a");
+        assert!(execute("a", "http.upload", post, true).await.is_err());
     }
 
     #[tokio::test]
