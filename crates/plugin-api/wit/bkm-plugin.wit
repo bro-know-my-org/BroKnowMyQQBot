@@ -1,4 +1,4 @@
-package bkm:plugin@1.7.0;
+package bkm:plugin@1.9.0;
 
 interface types {
     record command-context {
@@ -471,8 +471,57 @@ world qq-managed-plugin {
     export management;
 }
 
+// Asset bytes stay in the host. GET returns AssetReference, POST returns HttpResponse.
+interface transfer-handler {
+    use types.{event-envelope, disposition, state-op, diagnostic, plugin-error, command-payload, http-header};
+
+    record http-download-command {
+        url: string,
+        headers: list<http-header>,
+        timeout-ms: u64,
+        max-response-bytes: u64,
+    }
+    record http-upload-command {
+        asset-id: string,
+        url: string,
+        headers: list<http-header>,
+        timeout-ms: u64,
+        max-response-bytes: u64,
+    }
+    variant transfer-payload {
+        core(command-payload),
+        http-download(http-download-command),
+        http-upload(http-upload-command),
+    }
+    record command {
+        command-id: string,
+        idempotency-key: option<string>,
+        deadline-ms: option<u64>,
+        payload: transfer-payload,
+    }
+    record output {
+        disposition: disposition,
+        state-ops: list<state-op>,
+        commands: list<command>,
+        diagnostics: list<diagnostic>,
+    }
+    on-event: func(event: event-envelope) -> result<output, plugin-error>;
+}
+
+world transfer-plugin {
+    import queries;
+    export lifecycle;
+    export transfer-handler;
+}
+
+world transfer-managed-plugin {
+    include transfer-plugin;
+    export management;
+}
+
 // Host binding generation includes every supported export.
 world host-plugins {
     include managed-plugin;
+    export transfer-handler;
     export qq-handler;
 }

@@ -102,6 +102,11 @@ impl PluginManifest {
         {
             return Err(ManifestError::FeatureRequiresProtocol17);
         }
+        if self.uses_http_transfers()
+            && (0..9).any(|minor| requirement_matches_bpp_minor(&requirement, minor))
+        {
+            return Err(ManifestError::FeatureRequiresProtocol19);
+        }
         self.validate_webhooks(&requirement)?;
         if self.runtime.max_concurrency == 0 {
             return Err(ManifestError::ZeroConcurrency);
@@ -125,21 +130,7 @@ impl PluginManifest {
                 self.permissions.storage_quota_bytes,
             ));
         }
-        for action in &self.permissions.actions {
-            if !matches!(
-                action.as_str(),
-                "message.reply"
-                    | "message.send"
-                    | "media.reply"
-                    | "media.send"
-                    | "media.create"
-                    | crate::QQ_MARKDOWN_REPLY
-                    | crate::QQ_MARKDOWN_SEND
-                    | crate::QQ_BUTTON_ACK
-            ) {
-                return Err(ManifestError::UnsupportedAction(action.clone()));
-            }
-        }
+        self.validate_actions()?;
         let mut subscription_ids = BTreeSet::new();
         for subscription in &self.subscriptions {
             if subscription.id.is_empty() || subscription.event.is_empty() {
@@ -155,6 +146,27 @@ impl PluginManifest {
         validate_http_permissions(&self.permissions.http)?;
         for permission in &self.permissions.browser {
             permission.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_actions(&self) -> Result<(), ManifestError> {
+        for action in &self.permissions.actions {
+            if !matches!(
+                action.as_str(),
+                "message.reply"
+                    | "message.send"
+                    | "media.reply"
+                    | "media.send"
+                    | "media.create"
+                    | "http.download"
+                    | "http.upload"
+                    | crate::QQ_MARKDOWN_REPLY
+                    | crate::QQ_MARKDOWN_SEND
+                    | crate::QQ_BUTTON_ACK
+            ) {
+                return Err(ManifestError::UnsupportedAction(action.clone()));
+            }
         }
         Ok(())
     }
@@ -186,6 +198,11 @@ impl PluginManifest {
             return Err(ManifestError::InvalidWebhooks);
         }
         Ok(())
+    }
+
+    pub fn uses_http_transfers(&self) -> bool {
+        self.permissions.actions.contains("http.download")
+            || self.permissions.actions.contains("http.upload")
     }
 
     pub fn uses_qq_rich_messages(&self) -> bool {
@@ -871,6 +888,8 @@ pub enum StoragePermission {
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
+    #[error("HTTP asset transfers require a protocol range excluding versions before BPP 1.9")]
+    FeatureRequiresProtocol19,
     #[error("webhook declarations require a protocol range that excludes versions before BPP 1.8")]
     FeatureRequiresProtocol18,
     #[error(
@@ -979,6 +998,25 @@ mod tests {
 
         assert_eq!(manifest.id.as_str(), "dev.bkm.ping");
         assert_eq!(manifest.subscriptions.len(), 1);
+    }
+
+    #[test]
+    fn transfers_require_protocol_19() {
+        for action in ["http.download", "http.upload"] {
+            let mut manifest = PluginManifest::from_toml(include_str!(
+                "../../../test-support/wasm-plugins/ping/plugin.toml"
+            ))
+            .unwrap();
+            manifest.permissions.actions.insert(action.into());
+            manifest.protocol = ">=1.8.99,<2".into();
+            assert!(matches!(
+                manifest.validate(),
+                Err(ManifestError::FeatureRequiresProtocol19)
+            ));
+            manifest.protocol = ">=1.9,<2".into();
+            manifest.validate().unwrap();
+            assert!(manifest.requested_capabilities().contains(action));
+        }
     }
 
     #[test]

@@ -25,14 +25,14 @@ pub use protocol::{
     ActionCompleted, ActionStatus, AssetReference, BrowserColorScheme, BrowserRun,
     BrowserRunResult, BrowserScreenshotFormat, BrowserStep, BrowserViewport, BrowserWaitUntil,
     CallerAuthority, CallerRole, Disposition, ExtensionPayload, HandlerOutput, HealthStatus,
-    HostQueries, HttpRequest, HttpResponse, InitContext, MediaCreate, MediaReply, MediaSend,
-    PluginCommand, PluginDiagnostic, PluginError, PluginEventEnvelope, PluginMessageTarget,
-    ScheduleCancel, ScheduleCreate, ScheduleTriggered, StateOp, StateValue, StaticPlugin,
+    HostQueries, HttpDownload, HttpRequest, HttpResponse, HttpUpload, InitContext, MediaCreate,
+    MediaReply, MediaSend, PluginCommand, PluginDiagnostic, PluginError, PluginEventEnvelope,
+    PluginMessageTarget, ScheduleCancel, ScheduleCreate, ScheduleTriggered, StateOp, StateValue,
+    StaticPlugin,
 };
 
 pub use qq::*;
 
-pub const BPP_VERSION: &str = "1.8.0";
-/// Component ABI version. BPP 1.8 adds a Manifest declaration and uses the existing event ABI.
-pub const BPP_WIT_VERSION: &str = "1.7.0";
+pub const BPP_VERSION: &str = "1.9.0";
+pub const BPP_WIT_VERSION: &str = "1.9.0";
 pub const WEBHOOK_RECEIVED: &str = "webhook.received";
