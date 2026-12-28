@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -24,9 +25,10 @@ use url::{Host, Url};
 use zeroize::Zeroizing;
 
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
-const MAX_REQUEST_HEADERS: usize = 64;
-const MAX_REQUEST_HEADER_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_REQUEST_HEADERS: usize = 64;
+pub(crate) const MAX_REQUEST_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BEARER_CREDENTIAL_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_UPLOAD_RESPONSE_BYTES: u64 = 128 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const MAX_TIMEOUT_MS: u64 = 15_000;
 const MAX_REDIRECTS: usize = 3;
@@ -58,6 +60,39 @@ pub trait HttpExecutor: Send + Sync + 'static {
         granted_capabilities: &BTreeSet<String>,
         request: &HttpRequest,
     ) -> Result<HttpResponse, HttpExecutionError>;
+
+    /// Host-built GET or POST. Custom executors may retain their stricter request limits.
+    async fn execute_transfer(
+        &self,
+        permissions: &[HttpPermission],
+        granted_capabilities: &BTreeSet<String>,
+        request: HttpRequest,
+        upload: Option<Arc<[u8]>>,
+    ) -> Result<HttpResponse, HttpExecutionError> {
+        validate_transfer(&request, upload.as_deref())?;
+        let url = Url::parse(&request.url)
+            .map_err(|e| HttpExecutionError::InvalidRequest(e.to_string()))?;
+        authorized_target(&url, &request.method, permissions, granted_capabilities)?;
+        for name in request.headers.keys() {
+            validate_request_header(name)?;
+        }
+        let mut request = request;
+        request.body = upload.map(|data| data.to_vec());
+        let limit = request.max_response_bytes;
+        let response = self
+            .execute(permissions, granted_capabilities, &request)
+            .await?;
+        let header_bytes = response.headers.iter().fold(0usize, |n, (k, v)| {
+            n.saturating_add(k.len()).saturating_add(v.len())
+        });
+        if response.body.len() as u64 > limit
+            || response.headers.len() > MAX_RESPONSE_HEADERS
+            || header_bytes > MAX_RESPONSE_HEADER_BYTES
+        {
+            return Err(HttpExecutionError::ResponseTooLarge);
+        }
+        Ok(response)
+    }
 }
 
 #[derive(Default)]
@@ -135,7 +170,37 @@ impl HttpExecutor for SecureHttpExecutor {
         granted_capabilities: &BTreeSet<String>,
         request: &HttpRequest,
     ) -> Result<HttpResponse, HttpExecutionError> {
-        validate_request_limits(request)?;
+        validate_request_limits(request, MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BYTES)?;
+        self.send_request(permissions, granted_capabilities, request, None)
+            .await
+    }
+
+    async fn execute_transfer(
+        &self,
+        permissions: &[HttpPermission],
+        granted_capabilities: &BTreeSet<String>,
+        request: HttpRequest,
+        upload: Option<Arc<[u8]>>,
+    ) -> Result<HttpResponse, HttpExecutionError> {
+        validate_transfer(&request, upload.as_deref())?;
+        self.send_request(
+            permissions,
+            granted_capabilities,
+            &request,
+            upload.map(bytes::Bytes::from_owner),
+        )
+        .await
+    }
+}
+
+impl SecureHttpExecutor {
+    async fn send_request(
+        &self,
+        permissions: &[HttpPermission],
+        granted_capabilities: &BTreeSet<String>,
+        request: &HttpRequest,
+        mut upload: Option<bytes::Bytes>,
+    ) -> Result<HttpResponse, HttpExecutionError> {
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|error| HttpExecutionError::InvalidRequest(error.to_string()))?;
         let mut url = Url::parse(&request.url)
@@ -179,10 +244,12 @@ impl HttpExecutor for SecureHttpExecutor {
                 validate_credential_injection_limits(request, &value)?;
                 builder = builder.header(AUTHORIZATION, value);
             }
-            if let Some(body) = &request.body {
+            if let Some(body) = upload.take() {
+                builder = builder.body(body);
+            } else if let Some(body) = &request.body {
                 builder = builder.body(body.clone());
             }
-            let mut response = builder
+            let response = builder
                 .send()
                 .await
                 .map_err(|error| HttpExecutionError::Transport(error.to_string()))?;
@@ -207,37 +274,43 @@ impl HttpExecutor for SecureHttpExecutor {
                 }
             }
 
-            let response_limit = request.max_response_bytes.min(MAX_RESPONSE_BYTES);
-            if response
-                .content_length()
-                .is_some_and(|length| length > response_limit)
-            {
-                return Err(HttpExecutionError::ResponseTooLarge);
-            }
-            let headers = response_headers(response.headers())?;
-            let status = response.status().as_u16();
-            let final_url = response.url().to_string();
-            let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|error| HttpExecutionError::Transport(error.to_string()))?
-            {
-                if body.len().saturating_add(chunk.len())
-                    > usize::try_from(response_limit).unwrap_or(usize::MAX)
-                {
-                    return Err(HttpExecutionError::ResponseTooLarge);
-                }
-                body.extend_from_slice(&chunk);
-            }
-            return Ok(HttpResponse {
-                status,
-                final_url,
-                headers,
-                body,
-            });
+            return read_response(response, request.max_response_bytes).await;
         }
     }
+}
+
+async fn read_response(
+    mut response: reqwest::Response,
+    response_limit: u64,
+) -> Result<HttpResponse, HttpExecutionError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > response_limit)
+    {
+        return Err(HttpExecutionError::ResponseTooLarge);
+    }
+    let headers = response_headers(response.headers())?;
+    let status = response.status().as_u16();
+    let final_url = response.url().to_string();
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| HttpExecutionError::Transport(error.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len())
+            > usize::try_from(response_limit).unwrap_or(usize::MAX)
+        {
+            return Err(HttpExecutionError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponse {
+        status,
+        final_url,
+        headers,
+        body,
+    })
 }
 
 fn bearer_authorization_value(
@@ -304,25 +377,51 @@ fn validate_credential_injection_limits(
     Ok(())
 }
 
-fn validate_request_limits(request: &HttpRequest) -> Result<(), HttpExecutionError> {
+fn validate_transfer(
+    request: &HttpRequest,
+    upload: Option<&[u8]>,
+) -> Result<(), HttpExecutionError> {
+    use crate::assets::MAX_ASSET_BYTES;
+    let response_limit = match (request.method.as_str(), upload) {
+        ("GET", None) => MAX_ASSET_BYTES as u64,
+        ("POST", Some(data)) if data.len() <= MAX_ASSET_BYTES => MAX_UPLOAD_RESPONSE_BYTES,
+        _ => {
+            return Err(HttpExecutionError::InvalidRequest(
+                "invalid HTTP transfer".into(),
+            ));
+        }
+    };
+    if request.body.is_some() {
+        return Err(HttpExecutionError::InvalidRequest(
+            "inline transfer body".into(),
+        ));
+    }
+    validate_request_limits(request, 0, response_limit)
+}
+
+fn validate_request_limits(
+    request: &HttpRequest,
+    body_limit: usize,
+    response_limit: u64,
+) -> Result<(), HttpExecutionError> {
     if request.timeout_ms == 0 || request.timeout_ms > MAX_TIMEOUT_MS {
         return Err(HttpExecutionError::InvalidRequest(format!(
             "timeout_ms must be between 1 and {MAX_TIMEOUT_MS}"
         )));
     }
-    if request.max_response_bytes == 0 || request.max_response_bytes > MAX_RESPONSE_BYTES {
+    if request.max_response_bytes == 0 || request.max_response_bytes > response_limit {
         return Err(HttpExecutionError::InvalidRequest(format!(
-            "max_response_bytes must be between 1 and {MAX_RESPONSE_BYTES}"
+            "max_response_bytes must be between 1 and {response_limit}"
         )));
     }
     if request
         .body
         .as_ref()
-        .is_some_and(|body| body.len() > MAX_REQUEST_BODY_BYTES)
+        .is_some_and(|body| body.len() > body_limit)
     {
-        return Err(HttpExecutionError::InvalidRequest(
-            "request body exceeds 256 KiB".to_owned(),
-        ));
+        return Err(HttpExecutionError::InvalidRequest(format!(
+            "request body exceeds {body_limit} bytes"
+        )));
     }
     let request_header_bytes = request
         .headers
@@ -535,6 +634,49 @@ mod tests {
         MAX_BEARER_CREDENTIAL_BYTES, MAX_REQUEST_HEADERS, SecureHttpExecutor, authorized_target,
         bearer_authorization_value, is_public_ip, validate_credential_injection_limits,
     };
+
+    #[tokio::test]
+    async fn transfer_limits_do_not_relax_http_request_or_target_grants() {
+        use super::{HttpExecutionError, HttpExecutor as _};
+        let executor = SecureHttpExecutor::default();
+        let mut request = HttpRequest {
+            method: "GET".into(),
+            url: "https://api.example.com/v1/image".into(),
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: 5000,
+            max_response_bytes: 8 * 1024 * 1024,
+        };
+        let mut target = permission();
+        target.methods.insert("POST".into());
+        let permissions = [target];
+        let grants = BTreeSet::from(["http.request".into()]);
+        for method in ["GET", "POST"] {
+            request.method = method.into();
+            if method == "POST" {
+                request.body = Some(vec![0; 300_000]);
+                request.max_response_bytes = 4096;
+            }
+            assert!(matches!(
+                executor.execute(&permissions, &grants, &request).await,
+                Err(HttpExecutionError::InvalidRequest(_))
+            ));
+            let upload = request.body.take().map(std::sync::Arc::<[u8]>::from);
+            assert!(matches!(
+                executor
+                    .execute_transfer(&permissions, &grants, request.clone(), upload.clone())
+                    .await,
+                Err(HttpExecutionError::Denied(_))
+            ));
+            request.max_response_bytes += 8 * 1024 * 1024;
+            assert!(matches!(
+                executor
+                    .execute_transfer(&permissions, &grants, request.clone(), upload)
+                    .await,
+                Err(HttpExecutionError::InvalidRequest(_))
+            ));
+        }
+    }
 
     fn permission() -> HttpPermission {
         HttpPermission {

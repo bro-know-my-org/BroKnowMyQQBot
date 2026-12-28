@@ -1936,6 +1936,7 @@ dependencies = [
  "base64",
  "bot-core",
  "builtin-plugins",
+ "bytes",
  "futures-util",
  "hex",
  "image",

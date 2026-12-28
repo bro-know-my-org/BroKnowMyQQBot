@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const ASSET_TTL: Duration = Duration::from_secs(10 * 60);
-const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INSTANCE_ASSETS: usize = 32;
 const MAX_INSTANCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STORE_ASSETS: usize = 256;
