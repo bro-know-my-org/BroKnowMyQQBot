@@ -61,6 +61,7 @@ pub(super) struct Bindings {
 }
 
 enum Handler {
+    Transfer(exports::bkm::plugin::transfer_handler::Guest),
     Qq(exports::bkm::plugin::qq_handler::Guest),
     Current(exports::bkm::plugin::handler::Guest),
     Legacy(LegacyHandler),
@@ -70,7 +71,7 @@ impl Bindings {
     pub(super) fn new(
         store: &mut Store<StoreData>,
         instance: &Instance,
-        requires_qq: bool,
+        manifest: &plugin_api::PluginManifest,
     ) -> anyhow::Result<Self> {
         let pre = instance.instance_pre(&*store);
         let lifecycle = exports::bkm::plugin::lifecycle::GuestIndices::new(&pre)?
@@ -79,7 +80,22 @@ impl Bindings {
             .component()
             .get_export_index(None, "bkm:plugin/qq-handler@1.7.0")
             .is_some();
-        let handler = if has_qq || requires_qq {
+        let has_transfer = pre
+            .component()
+            .get_export_index(None, "bkm:plugin/transfer-handler@1.9.0")
+            .is_some();
+        let handler = if manifest.uses_http_transfers()
+            || (has_transfer && !manifest.uses_qq_rich_messages())
+        {
+            anyhow::ensure!(
+                !manifest.uses_qq_rich_messages(),
+                "transfer-handler cannot be combined with QQ Markdown actions, button acknowledgements or button subscriptions"
+            );
+            Handler::Transfer(
+                exports::bkm::plugin::transfer_handler::GuestIndices::new(&pre)?
+                    .load(&mut *store, instance)?,
+            )
+        } else if has_qq || manifest.uses_qq_rich_messages() {
             anyhow::ensure!(
                 has_qq,
                 "BPP QQ Markdown and buttons require the qq-handler export"
@@ -138,6 +154,14 @@ impl Bindings {
         store: &mut Store<StoreData>,
         event: &PluginEventEnvelope,
     ) -> Result<HandlerOutput, PluginError> {
+        if let Handler::Transfer(handler) = &self.handler {
+            let output = handler
+                .call_on_event(store, &wit_event(event)?)
+                .await
+                .map_err(runtime_error)?
+                .map_err(guest_error)?;
+            return super::conversion::transfer_output(output);
+        }
         if let Handler::Qq(handler) = &self.handler {
             let output = handler
                 .call_on_event(store, &qq::wit_event(event)?)
@@ -160,7 +184,9 @@ impl Bindings {
         event: &types::EventEnvelope,
     ) -> anyhow::Result<Result<types::HandlerOutput, types::PluginError>> {
         match &self.handler {
-            Handler::Qq(_) => unreachable!("QQ events use the QQ handler directly"),
+            Handler::Transfer(_) | Handler::Qq(_) => {
+                unreachable!("specialized handlers are called directly")
+            }
             Handler::Current(handler) => handler.call_on_event(store, event).await,
             Handler::Legacy(handler) => {
                 let (output,) = handler.call_async(&mut *store, (event.clone(),)).await?;

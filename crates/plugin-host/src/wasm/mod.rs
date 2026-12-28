@@ -319,9 +319,8 @@ impl WasmPlugin {
             .instantiate_async(&mut store, component)
             .await
             .map_err(WasmPluginError::Wasmtime)?;
-        let bindings =
-            compat::Bindings::new(&mut store, &instance, manifest.uses_qq_rich_messages())
-                .map_err(WasmPluginError::Wasmtime)?;
+        let bindings = compat::Bindings::new(&mut store, &instance, manifest)
+            .map_err(WasmPluginError::Wasmtime)?;
         Ok(WasmInstance { store, bindings })
     }
 

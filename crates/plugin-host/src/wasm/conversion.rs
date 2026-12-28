@@ -170,6 +170,175 @@ pub(super) fn wit_segment(segment: MessageSegment) -> types::MessageSegment {
     }
 }
 
+#[test]
+fn transfer_commands_project_only_metadata() {
+    use super::exports::bkm::plugin::transfer_handler as wit;
+    let cmd = |id: &str, payload| wit::Command {
+        command_id: id.into(),
+        idempotency_key: None,
+        deadline_ms: Some(5000),
+        payload,
+    };
+    let output = transfer_output(wit::Output {
+        disposition: types::Disposition::Continue,
+        state_ops: vec![],
+        diagnostics: vec![],
+        commands: vec![
+            cmd(
+                "get",
+                wit::TransferPayload::HttpDownload(wit::HttpDownloadCommand {
+                    url: "https://cdn.example.org/a".into(),
+                    headers: vec![],
+                    timeout_ms: 3000,
+                    max_response_bytes: 8_000_000,
+                }),
+            ),
+            cmd(
+                "post",
+                wit::TransferPayload::HttpUpload(wit::HttpUploadCommand {
+                    asset_id: "asset".into(),
+                    url: "https://uploads.github.com/".into(),
+                    headers: vec![types::HttpHeader {
+                        name: "Accept".into(),
+                        value: "application/json".into(),
+                    }],
+                    timeout_ms: 4000,
+                    max_response_bytes: 4096,
+                }),
+            ),
+        ],
+    })
+    .unwrap();
+    assert_eq!(output.commands[0].kind, "http.download");
+    assert_eq!(output.commands[0].payload["max_response_bytes"], 8_000_000);
+    assert_eq!(output.commands[1].kind, "http.upload");
+    assert_eq!(output.commands[1].payload["asset_id"], "asset");
+    assert_eq!(
+        output.commands[1].payload["headers"]["Accept"],
+        "application/json"
+    );
+    assert!(output.commands[1].payload.get("body").is_none());
+}
+
+fn transfer_headers(
+    items: Vec<types::HttpHeader>,
+    strings: usize,
+    total: &mut usize,
+) -> Result<BTreeMap<String, String>, PluginError> {
+    use crate::http::{MAX_REQUEST_HEADER_BYTES, MAX_REQUEST_HEADERS};
+    let invalid = || PluginError::Permanent("invalid or excessive transfer metadata".into());
+    if items.len() > MAX_REQUEST_HEADERS {
+        return Err(invalid());
+    }
+    let mut bytes = 0usize;
+    let mut seen = BTreeSet::new();
+    let mut headers = BTreeMap::new();
+    for header in items {
+        bytes = bytes
+            .saturating_add(header.name.len())
+            .saturating_add(header.value.len());
+        if bytes > MAX_REQUEST_HEADER_BYTES || !seen.insert(header.name.to_ascii_lowercase()) {
+            return Err(invalid());
+        }
+        headers.insert(header.name, header.value);
+    }
+    *total = total.saturating_add(bytes).saturating_add(strings);
+    if *total > MAX_ENCODED_VALUE_BYTES {
+        return Err(invalid());
+    }
+    Ok(headers)
+}
+
+#[test]
+fn transfer_headers_reject_duplicates_and_excess_bytes() {
+    let header = |name: &str| types::HttpHeader {
+        name: name.into(),
+        value: "v".into(),
+    };
+    for name in ["Accept", "accept"] {
+        assert!(transfer_headers(vec![header("Accept"), header(name)], 0, &mut 0).is_err());
+    }
+    assert!(transfer_headers(vec![header("x")], MAX_ENCODED_VALUE_BYTES, &mut 0).is_err());
+    assert!(transfer_headers(vec![header(&"x".repeat(32769))], 0, &mut 0).is_err());
+}
+
+pub(super) fn transfer_output(
+    output: super::exports::bkm::plugin::transfer_handler::Output,
+) -> Result<HandlerOutput, PluginError> {
+    use super::exports::bkm::plugin::transfer_handler::TransferPayload;
+    validate_wit_commands(
+        output.commands.len(),
+        output.commands.iter().filter_map(|cmd| match &cmd.payload {
+            TransferPayload::Core(payload) => Some(payload),
+            _ => None,
+        }),
+        true,
+    )?;
+    let mut total = 0;
+    let commands = output
+        .commands
+        .into_iter()
+        .map(|cmd| {
+            let metadata = cmd
+                .command_id
+                .len()
+                .saturating_add(cmd.idempotency_key.as_ref().map_or(0, String::len));
+            let (kind, payload) = match cmd.payload {
+                TransferPayload::Core(payload) => {
+                    return plugin_command(types::Command {
+                        command_id: cmd.command_id,
+                        idempotency_key: cmd.idempotency_key,
+                        deadline_ms: cmd.deadline_ms,
+                        payload,
+                    });
+                }
+                TransferPayload::HttpDownload(r) => (
+                    "http.download",
+                    serde_json::to_value(plugin_api::HttpDownload {
+                        headers: transfer_headers(
+                            r.headers,
+                            metadata.saturating_add(r.url.len()),
+                            &mut total,
+                        )?,
+                        url: r.url,
+                        timeout_ms: r.timeout_ms,
+                        max_response_bytes: r.max_response_bytes,
+                    }),
+                ),
+                TransferPayload::HttpUpload(r) => (
+                    "http.upload",
+                    serde_json::to_value(plugin_api::HttpUpload {
+                        headers: transfer_headers(
+                            r.headers,
+                            metadata
+                                .saturating_add(r.url.len())
+                                .saturating_add(r.asset_id.len()),
+                            &mut total,
+                        )?,
+                        asset_id: r.asset_id,
+                        url: r.url,
+                        timeout_ms: r.timeout_ms,
+                        max_response_bytes: r.max_response_bytes,
+                    }),
+                ),
+            };
+            Ok(PluginCommand {
+                command_id: cmd.command_id,
+                idempotency_key: cmd.idempotency_key,
+                deadline_ms: cmd.deadline_ms,
+                kind: kind.into(),
+                payload: payload.map_err(|e| PluginError::Permanent(e.to_string()))?,
+            })
+        })
+        .collect::<Result<_, PluginError>>()?;
+    Ok(handler_output_parts(
+        output.disposition,
+        output.state_ops,
+        commands,
+        output.diagnostics,
+    ))
+}
+
 pub(super) fn handler_output(output: types::HandlerOutput) -> Result<HandlerOutput, PluginError> {
     validate_wit_commands(
         output.commands.len(),
