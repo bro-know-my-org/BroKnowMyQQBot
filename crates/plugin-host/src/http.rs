@@ -32,6 +32,7 @@ pub(crate) const MAX_UPLOAD_RESPONSE_BYTES: u64 = 128 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const MAX_TIMEOUT_MS: u64 = 15_000;
 const MAX_REDIRECTS: usize = 3;
+const MAX_DNS_CONNECTION_CANDIDATES: usize = 16;
 const MAX_RESPONSE_HEADERS: usize = 64;
 const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 const HTTP_BEARER_ENV_PREFIX: &str = "BKMQB_PLUGIN_HTTP_BEARER_";
@@ -533,23 +534,33 @@ async fn resolve_public_addresses(
 ) -> Result<Vec<SocketAddr>, HttpExecutionError> {
     let addresses = lookup_host((host, port))
         .await
-        .map_err(|error| HttpExecutionError::Dns(error.to_string()))?
-        .take(17)
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
+        .map_err(|error| HttpExecutionError::Dns(error.to_string()))?;
+    select_public_addresses(addresses)
+}
+
+fn select_public_addresses(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, HttpExecutionError> {
+    let mut candidates = Vec::with_capacity(MAX_DNS_CONNECTION_CANDIDATES);
+    for address in addresses {
+        if !is_public_ip(address.ip()) {
+            return Err(HttpExecutionError::NonPublicAddress);
+        }
+        if candidates.len() < MAX_DNS_CONNECTION_CANDIDATES {
+            candidates.push(address);
+        } else if candidates.iter().all(|candidate| {
+            candidate.ip().to_canonical().is_ipv4() != address.ip().to_canonical().is_ipv4()
+        }) {
+            // Keep a fallback for the other family even if it appears late in the DNS results.
+            candidates[MAX_DNS_CONNECTION_CANDIDATES - 1] = address;
+        }
+    }
+    if candidates.is_empty() {
         return Err(HttpExecutionError::Dns(
             "DNS returned no addresses".to_owned(),
         ));
     }
-    if addresses.len() > 16 {
-        return Err(HttpExecutionError::Dns(
-            "DNS returned too many addresses".to_owned(),
-        ));
-    }
-    if addresses.iter().any(|address| !is_public_ip(address.ip())) {
-        return Err(HttpExecutionError::NonPublicAddress);
-    }
-    Ok(addresses)
+    Ok(candidates)
 }
 
 fn is_public_ip(address: IpAddr) -> bool {
@@ -621,7 +632,7 @@ fn response_headers(
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
-        net::IpAddr,
+        net::{IpAddr, SocketAddr},
         str::FromStr,
     };
 
@@ -631,13 +642,14 @@ mod tests {
     use url::Url;
 
     use super::{
-        MAX_BEARER_CREDENTIAL_BYTES, MAX_REQUEST_HEADERS, SecureHttpExecutor, authorized_target,
-        bearer_authorization_value, is_public_ip, validate_credential_injection_limits,
+        HttpExecutionError, MAX_BEARER_CREDENTIAL_BYTES, MAX_DNS_CONNECTION_CANDIDATES,
+        MAX_REQUEST_HEADERS, SecureHttpExecutor, authorized_target, bearer_authorization_value,
+        is_public_ip, select_public_addresses, validate_credential_injection_limits,
     };
 
     #[tokio::test]
     async fn transfer_limits_do_not_relax_http_request_or_target_grants() {
-        use super::{HttpExecutionError, HttpExecutor as _};
+        use super::HttpExecutor as _;
         let executor = SecureHttpExecutor::default();
         let mut request = HttpRequest {
             method: "GET".into(),
@@ -814,6 +826,56 @@ mod tests {
         assert!(validate_credential_injection_limits(&request, &authorization).is_err());
         request.headers.pop_last();
         assert!(validate_credential_injection_limits(&request, &authorization).is_ok());
+    }
+
+    #[test]
+    fn dns_connection_candidates_preserve_order_and_include_both_families() {
+        let ipv4 = (1..=16).map(|last| SocketAddr::from(([8, 8, 4, last], 443)));
+        let ipv6 =
+            (1..=9).map(|last| SocketAddr::from(([0x2606, 0x4700, 0, 0, 0, 0, 0, last], 443)));
+        let addresses: Vec<_> = ipv4.chain(ipv6).collect();
+        let limit = MAX_DNS_CONNECTION_CANDIDATES;
+        let candidates = select_public_addresses(addresses.iter().copied()).unwrap();
+        assert_eq!(candidates.len(), limit);
+        assert_eq!(candidates[..limit - 1], addresses[..limit - 1]);
+        assert_eq!(candidates[limit - 1], addresses[16]);
+    }
+
+    #[test]
+    fn dns_connection_candidates_accept_the_limit_and_cap_single_family_results() {
+        let addresses: Vec<_> = (1..=17)
+            .map(|last| SocketAddr::from(([8, 8, 4, last], 443)))
+            .collect();
+        let boundary = &addresses[..MAX_DNS_CONNECTION_CANDIDATES];
+        assert_eq!(
+            select_public_addresses(boundary.iter().copied()).unwrap(),
+            boundary
+        );
+        assert_eq!(
+            select_public_addresses(addresses.iter().copied()).unwrap(),
+            boundary
+        );
+    }
+
+    #[test]
+    fn dns_connection_candidates_reject_non_public_tail_addresses() {
+        let public = SocketAddr::from(([8, 8, 8, 8], 443));
+        for tail in ["127.0.0.1:443", "[::1]:443", "[::ffff:10.0.0.1]:443"] {
+            let addresses = std::iter::repeat_n(public, MAX_DNS_CONNECTION_CANDIDATES + 8)
+                .chain([tail.parse().unwrap()]);
+            assert!(matches!(
+                select_public_addresses(addresses),
+                Err(HttpExecutionError::NonPublicAddress)
+            ));
+        }
+    }
+
+    #[test]
+    fn dns_connection_candidates_reject_empty_results() {
+        assert!(matches!(
+            select_public_addresses([]),
+            Err(HttpExecutionError::Dns(message)) if message == "DNS returned no addresses"
+        ));
     }
 
     #[test]
