@@ -1,5 +1,7 @@
 //! QQ panel publication is independent of command dispatch and authorization.
+mod journal;
 mod plan;
+mod sync;
 #[cfg(test)]
 mod tests;
 
