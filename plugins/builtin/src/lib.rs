@@ -69,6 +69,7 @@ fn message_plugin_manifest(
             description: command_description(command),
             audience: Audience::Public,
             subcommands: Vec::new(),
+            qq_group_panel: None,
         }],
         permissions: PluginPermissions {
             actions,
@@ -107,6 +108,7 @@ fn command_declaration(name: &str, description: &str) -> CommandDeclaration {
         description: description.to_owned(),
         audience: Audience::Public,
         subcommands: Vec::new(),
+        qq_group_panel: None,
     }
 }
 
@@ -453,6 +455,7 @@ mod tests {
             description: "探针".to_owned(),
             audience: Audience::DevDiagnostic,
             subcommands: Vec::new(),
+            qq_group_panel: None,
         };
         let hidden = CommandDeclaration {
             name: "secret".to_owned(),
@@ -460,6 +463,7 @@ mod tests {
             description: "隐藏".to_owned(),
             audience: Audience::Hidden,
             subcommands: Vec::new(),
+            qq_group_panel: None,
         };
         let plugin = HelpPlugin::with_commands([admin, diagnostic, hidden]);
 
@@ -574,6 +578,7 @@ mod tests {
             description: "description\n需要更高权限\n/fake".to_owned(),
             audience: Audience::Public,
             subcommands: Vec::new(),
+            qq_group_panel: None,
         }]);
         let output = plugin
             .on_test_event(

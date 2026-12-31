@@ -1,0 +1,24 @@
+manifest_version = 1
+id = "dev.bkm.wasm-ping"
+version = "0.1.0"
+protocol = ">=1.10,<2"
+
+[metadata]
+default_locale = "zh-CN"
+
+[metadata.locales."zh-CN"]
+name = "连通性测试"
+
+[[subscriptions]]
+id = "messages"
+event = "message.created"
+scopes = ["group"]
+
+[[commands]]
+name = "ping"
+description = "测试机器人"
+
+[commands.qq_group_panel]
+
+[permissions]
+actions = ["message.reply"]

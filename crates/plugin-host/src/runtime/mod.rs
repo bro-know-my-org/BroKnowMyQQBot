@@ -3688,6 +3688,7 @@ mod tests {
                 .unwrap();
             let mut manifest = PingPlugin::default().manifest().clone();
             if subscribes {
+                manifest.commands[0].qq_group_panel = None;
                 manifest.subscriptions[0].event = "action.completed".to_owned();
                 manifest.subscriptions[0].scopes.clear();
             }

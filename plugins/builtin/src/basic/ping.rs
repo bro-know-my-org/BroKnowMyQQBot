@@ -10,15 +10,11 @@ pub struct PingPlugin {
 
 impl Default for PingPlugin {
     fn default() -> Self {
-        Self {
-            manifest: message_plugin_manifest(
-                "dev.bkm.ping",
-                "Ping",
-                "ping",
-                "message.reply",
-                false,
-            ),
-        }
+        let mut manifest =
+            message_plugin_manifest("dev.bkm.ping", "Ping", "ping", "message.reply", false);
+        manifest.protocol = ">=1.10,<2".into();
+        manifest.commands[0].qq_group_panel = Some(plugin_api::QqGroupPanel::default());
+        Self { manifest }
     }
 }
 

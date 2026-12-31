@@ -28,6 +28,7 @@ impl Default for SchedulerProbePlugin {
             description: "Cancel a scheduler probe task".to_owned(),
             audience: Audience::DevDiagnostic,
             subcommands: Vec::new(),
+            qq_group_panel: None,
         });
         manifest.subscriptions.extend([
             Subscription {

@@ -138,6 +138,13 @@ async fn wasm_ping_matches_static_ping_through_bpp_host_and_adapter() {
         )
         .unwrap();
     let package = ValidatedPluginPackage::from_bytes(&package_bytes).unwrap();
+    assert!(
+        package
+            .manifest()
+            .commands
+            .iter()
+            .all(|command| command.qq_group_panel.is_none())
+    );
     let wasm = Arc::new(WasmPlugin::from_package(package).await.unwrap());
 
     let static_action = run_ping(Arc::new(PingPlugin::default())).await;
@@ -254,5 +261,63 @@ async fn wasm_receives_current_platform_bound_authority_and_lifecycle_does_not_k
         );
         // The fixture rejects any privileged role retained by the next lifecycle call.
         wasm.health().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn panel_manifest_reuses_the_command_handler_and_passive_group_reply() {
+    use std::io::{Cursor, Write as _};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(
+            include_str!("../../../test-support/wasm-plugins/ping/commands.bkm-plugin.b64").trim(),
+        )
+        .unwrap();
+    let fixture = ValidatedPluginPackage::from_bytes(&bytes).unwrap();
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("plugin.toml", SimpleFileOptions::default())
+        .unwrap();
+    archive
+        .write_all(include_bytes!(
+            "../../../test-data/bpp/manifest-qq-group-panel.toml"
+        ))
+        .unwrap();
+    archive
+        .start_file("component.wasm", SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(fixture.component()).unwrap();
+    let package =
+        ValidatedPluginPackage::from_bytes(&archive.finish().unwrap().into_inner()).unwrap();
+    let wasm = WasmPlugin::from_package(package).await.unwrap();
+    let ping = PingPlugin::default();
+    assert_eq!(ping.manifest().commands, wasm.manifest().commands);
+    assert!(ping.manifest().commands[0].qq_group_panel.is_some());
+
+    for plugin in [Arc::new(ping) as Arc<dyn StaticPlugin>, Arc::new(wasm)] {
+        let mut host = StaticPluginHost::new(PluginStore::in_memory().unwrap());
+        host.register_trusted(plugin, "ping/test", BTreeMap::new())
+            .await
+            .unwrap();
+        let mut event = ping_event();
+        let Event::Message(message) = &mut event.event else {
+            unreachable!()
+        };
+        message.text = "  /ping".into();
+        message.segments = vec![MessageSegment::Text {
+            text: message.text.clone(),
+        }];
+        let Action::Reply(reply) = run_plugin(host, event, "qq.official").await else {
+            panic!("expected passive reply")
+        };
+        assert_eq!(
+            reply.target,
+            MessageTarget::Group {
+                group_id: "group".into()
+            }
+        );
+        assert_eq!(reply.source_message_id, "source-message");
+        assert_eq!(reply.content, "pong");
     }
 }

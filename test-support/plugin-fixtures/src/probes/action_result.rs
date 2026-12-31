@@ -102,6 +102,7 @@ pub(super) fn probe_manifest(id: &str, name: &str, command: &str, storage: bool)
             description: format!("Run /{command}"),
             audience: Audience::DevDiagnostic,
             subcommands: Vec::new(),
+            qq_group_panel: None,
         }],
         permissions: PluginPermissions {
             actions: BTreeSet::from(["message.reply".to_owned()]),

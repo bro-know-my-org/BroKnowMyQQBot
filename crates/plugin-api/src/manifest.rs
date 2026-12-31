@@ -143,9 +143,31 @@ impl PluginManifest {
             }
         }
         validate_commands(&self.commands)?;
+        self.validate_qq_group_panels(&requirement)?;
         validate_http_permissions(&self.permissions.http)?;
         for permission in &self.permissions.browser {
             permission.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_qq_group_panels(&self, requirement: &VersionReq) -> Result<(), ManifestError> {
+        if !self.commands.iter().any(|cmd| cmd.qq_group_panel.is_some()) {
+            return Ok(());
+        }
+        if (0..10).any(|minor| requirement_matches_bpp_minor(requirement, minor)) {
+            return Err(ManifestError::FeatureRequiresProtocol110);
+        }
+        if !self.subscriptions.iter().any(|subscription| {
+            subscription.event == "message.created"
+                && (subscription.scopes.is_empty() || subscription.scopes.contains("group"))
+        }) {
+            return Err(ManifestError::MissingPanelSubscription);
+        }
+        for command in &self.commands {
+            if let Some(panel) = &command.qq_group_panel {
+                panel.validate(command)?;
+            }
         }
         Ok(())
     }
@@ -586,11 +608,76 @@ pub struct CommandDeclaration {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub description: String,
-    /// Help-catalog metadata only; it does not alter BPP command execution.
+    /// Controls discovery in help and QQ panels without granting execution rights.
     #[serde(default, skip_serializing_if = "Audience::is_public")]
     pub audience: Audience,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subcommands: Vec<SubcommandDeclaration>,
+    #[serde(
+        default,
+        deserialize_with = "panel_table",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qq_group_panel: Option<QqGroupPanel>,
+}
+
+// A derived struct deserializer also accepts positional arrays. An empty array
+// must never opt a command into publication by defaulting both panel fields.
+fn panel_table<'de, D: Deserializer<'de>>(input: D) -> Result<Option<QqGroupPanel>, D::Error> {
+    Option::<toml::Table>::deserialize(input)?
+        .map(|table| {
+            toml::Value::Table(table)
+                .try_into()
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QqGroupPanel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// QQ group administrator visibility is independent of Bot authorization.
+    #[serde(default)]
+    pub only_admin: bool,
+}
+
+impl QqGroupPanel {
+    fn validate(&self, command: &CommandDeclaration) -> Result<(), ManifestError> {
+        let invalid = |reason| ManifestError::InvalidGroupPanel {
+            command: command.name.clone(),
+            reason,
+        };
+        match command.audience {
+            Audience::Public => {}
+            Audience::Admin if self.only_admin => {}
+            Audience::Admin => return Err(invalid("admin commands require only_admin = true")),
+            _ => return Err(invalid("only public and admin commands may be listed")),
+        }
+        if command.name.starts_with('/')
+            || command.name.contains(['*', '?'])
+            || panel_weight(&command.name) > 14
+        {
+            return Err(invalid(
+                "name must omit wildcards and the leading slash and have weight at most 14",
+            ));
+        }
+        let description = self.description.as_deref().unwrap_or(&command.description);
+        if description.trim().is_empty()
+            || description.chars().any(char::is_control)
+            || panel_weight(description) > 30
+        {
+            return Err(invalid(
+                "description must be nonblank, free of controls and have weight at most 30",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn panel_weight(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -888,6 +975,15 @@ pub enum StoragePermission {
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
+    #[error("qq_group_panel requires a protocol range excluding versions before BPP 1.10")]
+    FeatureRequiresProtocol110,
+    #[error("qq_group_panel requires a message.created subscription covering group")]
+    MissingPanelSubscription,
+    #[error("invalid qq_group_panel for command `{command}`: {reason}")]
+    InvalidGroupPanel {
+        command: String,
+        reason: &'static str,
+    },
     #[error("HTTP asset transfers require a protocol range excluding versions before BPP 1.9")]
     FeatureRequiresProtocol19,
     #[error("webhook declarations require a protocol range that excludes versions before BPP 1.8")]

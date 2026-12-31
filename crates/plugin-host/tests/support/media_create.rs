@@ -20,6 +20,7 @@ fn image_payload() -> Value {
 impl CardPlugin {
     fn new(payload: Value) -> Self {
         let mut manifest = PingPlugin::default().manifest().clone();
+        manifest.commands[0].qq_group_panel = None;
         ">=1.5,<2.0".clone_into(&mut manifest.protocol);
         manifest.permissions.actions =
             BTreeSet::from(["media.create".to_owned(), "media.reply".to_owned()]);

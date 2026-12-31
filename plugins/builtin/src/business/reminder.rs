@@ -474,6 +474,7 @@ fn command(name: &str, description: &str) -> CommandDeclaration {
         description: description.to_owned(),
         audience: Audience::Public,
         subcommands: Vec::new(),
+        qq_group_panel: None,
     }
 }
 

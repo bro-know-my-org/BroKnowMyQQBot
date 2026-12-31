@@ -296,6 +296,7 @@ impl Default for QuotaFixturePlugin {
             description: "Trigger an atomic storage quota rejection".to_owned(),
             audience: plugin_api::Audience::Hidden,
             subcommands: Vec::new(),
+            qq_group_panel: None,
         });
         manifest
             .permissions
