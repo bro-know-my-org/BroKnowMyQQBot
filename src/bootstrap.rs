@@ -91,6 +91,8 @@ async fn start(
     }
 
     management::check_access(&config.management)?;
+    // Sandbox and production share the same QQ API endpoint and application state.
+    let app = qq_credentials.as_ref().map(|(id, _)| id.clone());
     let AdapterSet { adapters, qq_api } = build_adapters(&config, qq_credentials).await?;
     let plugin_db = config.plugins.database.clone();
     if let Some(parent) = plugin_db.parent() {
@@ -136,6 +138,44 @@ async fn start(
     let plugins = Arc::new(manager.clone());
     let observer = RuntimeObserver::new();
     let shutdown_timeout = Duration::from_secs(config.runtime.shutdown_timeout_seconds);
+    let runtime = build_runtime(
+        &config,
+        adapters,
+        plugins.clone(),
+        observer.clone(),
+        shutdown_timeout,
+    )?;
+    let signal = wait_for_shutdown_signal();
+    tokio::pin!(signal);
+    let runtime_result = supervise_runtime(
+        runtime,
+        (
+            config.management,
+            config.webhooks,
+            crate::group_panels::Publisher {
+                app,
+                api: qq_api,
+                database: config.plugins.database,
+                bindings: config.qq.group_panels,
+            },
+        ),
+        observer,
+        manager,
+        live_logs,
+        shutdown_timeout,
+        (restart, signal.as_mut()),
+    )
+    .await;
+    finish_plugins(&plugins, runtime_result, signal.as_mut()).await
+}
+
+fn build_runtime(
+    config: &BotConfig,
+    adapters: Vec<Arc<dyn Adapter>>,
+    plugins: Arc<PluginManager>,
+    observer: RuntimeObserver,
+    shutdown_timeout: Duration,
+) -> Result<Runtime, Box<dyn std::error::Error>> {
     let mut runtime_builder = RuntimeBuilder::new()
         .queue_capacity(config.runtime.queue_capacity)
         .event_concurrency(config.runtime.event_concurrency)
@@ -144,8 +184,8 @@ async fn start(
         .dedup_store(Arc::new(MemoryDedupStore::try_new(
             config.runtime.dedup_capacity,
         )?))
-        .observer(observer.clone())
-        .handler(plugins.clone());
+        .observer(observer)
+        .handler(plugins);
     for adapter in adapters {
         runtime_builder = runtime_builder.adapter(adapter);
     }
@@ -156,19 +196,7 @@ async fn start(
         onebot11_enabled = config.onebot11.enabled,
         "starting BroKnowMyQQBot adapters"
     );
-    let signal = wait_for_shutdown_signal();
-    tokio::pin!(signal);
-    let runtime_result = supervise_runtime(
-        runtime,
-        (config.management, config.webhooks),
-        observer,
-        manager,
-        live_logs,
-        shutdown_timeout,
-        (restart, signal.as_mut()),
-    )
-    .await;
-    finish_plugins(&plugins, runtime_result, signal.as_mut()).await
+    Ok(runtime)
 }
 
 async fn finish_plugins(
@@ -270,7 +298,11 @@ async fn discover_browser_executor() -> Option<InstalledBrowserExecutor> {
 
 async fn supervise_runtime(
     runtime: Runtime,
-    services: (ManagementConfig, crate::webhooks::Config),
+    services: (
+        ManagementConfig,
+        crate::webhooks::Config,
+        crate::group_panels::Publisher,
+    ),
     observer: RuntimeObserver,
     manager: PluginManager,
     live_logs: logging::live::LogBuffer,
@@ -284,6 +316,14 @@ async fn supervise_runtime(
     // Reserve the fixed Webhook port before the management service asks for an automatic port.
     let webhook_listener = services.1.bind().await?;
     let (shutdown_handle, shutdown_signal) = shutdown_channel();
+    let stop_panels = shutdown_signal.clone();
+    let panel_manager = manager.clone();
+    // Journal commits may wait for another SQLite writer. Keep them off
+    // Tokio's async workers while using the runtime for HTTP and timers.
+    let handle = tokio::runtime::Handle::current();
+    let publisher = tokio::task::spawn_blocking(move || {
+        handle.block_on(services.2.run(panel_manager, stop_panels, shutdown_timeout));
+    });
     let runtime_run = runtime.run(shutdown_signal.clone());
     let management_service = management::serve(
         services.0,
@@ -349,6 +389,9 @@ async fn supervise_runtime(
             (runtime_result, management_result, decision.map(|_| ()))
         }
     };
+    if publisher.await.is_err() {
+        warn!("QQ panel publisher failed");
+    }
     if runtime_result.is_ok() && management_result.is_ok() {
         if let Err(error) = signal_result {
             return Err(error.into());

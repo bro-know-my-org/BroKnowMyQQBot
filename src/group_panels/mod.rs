@@ -125,3 +125,207 @@ fn selected_item(selection: &Selection, catalog: &Catalog) -> Option<PanelItem> 
         link: None,
     })
 }
+
+pub(crate) struct Publisher {
+    pub app: Option<String>,
+    pub api: Option<qqbot_protocol::OpenApiClient>,
+    pub database: std::path::PathBuf,
+    pub bindings: Vec<Binding>,
+}
+
+impl Publisher {
+    pub(crate) async fn run(
+        self,
+        manager: crate::plugin_management::PluginManager,
+        mut stop: bot_core::ShutdownSignal,
+        timeout: std::time::Duration,
+    ) {
+        let mut signal = stop.clone();
+        let publication = async {
+            let mut delay = 1;
+            while !signal.is_shutdown() {
+                let result = self.publish(&manager, signal.clone()).await;
+                if !matches!(&result, Err(sync::Failure::Store(e)) if matches!(e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+                {
+                    return result;
+                }
+                warn!("QQ panel journal busy; retrying from durable state");
+                tokio::select! {
+                    () = signal.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {},
+                }
+                delay = (delay * 2).min(60);
+            }
+            Ok(())
+        };
+        tokio::pin!(publication);
+        let result = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                if tokio::time::timeout(timeout, &mut publication).await.is_err() {
+                    warn!("QQ panel shutdown deadline reached; retaining outstanding intent");
+                }
+                return;
+            }
+            result = &mut publication => result,
+        };
+        if let Err(error) = result {
+            warn!(%error,"QQ panel synchronization stopped");
+        }
+    }
+
+    async fn publish(
+        &self,
+        manager: &crate::plugin_management::PluginManager,
+        mut stop: bot_core::ShutdownSignal,
+    ) -> Result<(), sync::Failure> {
+        if !crate::config::persistent_panel_database(&self.database) {
+            return Err(sync::Failure::Volatile);
+        }
+        let app_id = self.app.clone().unwrap_or_default();
+        let mut journal = journal::Journal::open(&self.database, app_id.clone())?;
+        if journal.other_apps()? {
+            warn!(
+                "QQ panels pending for a disconnected application; restore its credentials to clean up"
+            );
+        }
+        let Some(api) = &self.api else { return Ok(()) };
+        if self.bindings.is_empty() && journal.idle()? {
+            return Ok(());
+        }
+        let _lease = writer_lock(&app_id).map_err(|_| sync::Failure::Conflict)?;
+        let _database_lease = journal.lease()?;
+        journal.stop = Some(stop.clone());
+        let mut backoff = 1;
+        let mut generation = manager
+            .webhook_host()
+            .map_err(|_| sync::Failure::Stale)?
+            .panel_generation();
+        while !stop.is_shutdown() {
+            generation.borrow_and_update();
+            let host = manager.webhook_host().map_err(|_| sync::Failure::Stale)?;
+            if let Some(catalog) = host.panel_commands() {
+                let target = desired(&self.bindings, &host.command_prefix(), &catalog);
+                drop(host);
+                tracing::debug!(groups = target.len(), "QQ panel synchronization pending");
+                match sync::reconcile(api, &mut journal, &target, &generation).await {
+                    Ok(()) => tracing::info!(groups = target.len(), "QQ panel API state verified"),
+                    Err(sync::Failure::Stale) => continue,
+                    // Partial means at least one verified change. Zero progress
+                    // and ambiguous writes take the paused paths below.
+                    Err(sync::Failure::Partial(missing)) => {
+                        warn!(
+                            missing,
+                            "QQ panel batch incomplete; checking remaining targets"
+                        );
+                        tokio::select! {
+                            () = stop.cancelled() => break,
+                            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
+                            _ = generation.changed() => {},
+                        }
+                        continue;
+                    }
+                    Err(ref failure) if retryable(failure) => {
+                        let (sync::Failure::Read(e) | sync::Failure::Api(e)) = failure else {
+                            unreachable!()
+                        };
+                        sync::report(e);
+                        let pause = e
+                            .retry_after()
+                            .unwrap_or_default()
+                            .max(std::time::Duration::from_secs(backoff));
+                        backoff = (backoff * 2).min(60);
+                        tokio::select! {
+                            () = stop.cancelled() => break,
+                            () = tokio::time::sleep(pause) => {},
+                            _ = generation.changed(), if e.retry_after().is_none() => {},
+                        }
+                        continue;
+                    }
+                    Err(sync::Failure::Api(e) | sync::Failure::Read(e)) => {
+                        sync::report(&e);
+                        if let Some(delay) = e.retry_after() {
+                            tokio::select! { () = stop.cancelled() => break, () = tokio::time::sleep(delay) => {} }
+                        }
+                    }
+                    Err(sync::Failure::Store(ref e))
+                        if matches!(
+                            e.sqlite_error_code(),
+                            Some(
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            )
+                        ) =>
+                    {
+                        warn!("QQ panel journal busy; retaining writer leases");
+                        tokio::select! {
+                            () = stop.cancelled() => break,
+                            () = tokio::time::sleep(std::time::Duration::from_secs(backoff)) => {},
+                        }
+                        backoff = (backoff * 2).min(60);
+                        continue;
+                    }
+                    Err(error) => warn!(%error,"QQ panel synchronization paused"),
+                }
+            }
+            backoff = 1;
+            tokio::select! {
+                () = stop.cancelled() => break,
+                result = generation.changed() => if result.is_err() { break; },
+            }
+        }
+        Ok(())
+    }
+}
+
+fn retryable(failure: &sync::Failure) -> bool {
+    use qqbot_protocol::ApiError;
+    let (sync::Failure::Read(error) | sync::Failure::Api(error)) = failure else {
+        return false;
+    };
+    match error {
+        ApiError::Request(e) => matches!(failure, sync::Failure::Read(_)) || e.is_connect(),
+        ApiError::Authentication(qqbot_protocol::AuthError::Request(_)) => true,
+        ApiError::Authentication(qqbot_protocol::AuthError::HttpStatus { status }) => {
+            status.is_server_error()
+                || matches!(
+                    *status,
+                    reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::REQUEST_TIMEOUT
+                )
+        }
+        ApiError::HttpStatus { status, .. } => {
+            (matches!(failure, sync::Failure::Read(_)) && status.is_server_error())
+                || matches!(
+                    *status,
+                    reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::REQUEST_TIMEOUT
+                )
+        }
+        _ => false,
+    }
+}
+
+// An abstract socket is released on process death and also excludes writers
+// using another configuration or database on the same Linux host.
+#[cfg(target_os = "linux")]
+fn writer_lock(app: &str) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixListener},
+    };
+    let name = format!(
+        "bkmqb.panel.{}",
+        crate::config::config_revision(app.as_bytes())
+    );
+    UnixListener::bind_addr(&SocketAddr::from_abstract_name(name)?)
+}
+
+// Use a host-local exclusive bind independent of user-specific temp paths.
+// A port collision fails closed, leaving message dispatch unaffected.
+#[cfg(not(target_os = "linux"))]
+fn writer_lock(app: &str) -> std::io::Result<std::net::UdpSocket> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(app.as_bytes());
+    let port = 49152 + u16::from_be_bytes([digest[0], digest[1]]) % 16384;
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port))
+}
