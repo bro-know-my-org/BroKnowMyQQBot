@@ -1,5 +1,7 @@
 //! Minimal QQ `OpenAPI` client required by the WebSocket message loop.
 
+mod panel_inventory;
+
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
@@ -184,11 +186,45 @@ pub enum ApiError {
     InvalidStreamUploadResponse(#[source] StreamUploadValidationError),
 }
 
+impl ApiError {
+    /// Parsed server delay without exposing the response body or headers.
+    /// This does not authorize replaying a write.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::HttpStatus { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+}
+
+fn retry_after_delay(response: &Response) -> Option<Duration> {
+    let mut values = response
+        .headers()
+        .get_all(reqwest::header::RETRY_AFTER)
+        .iter();
+    let value = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() {
+        return None;
+    }
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let delay = Duration::from_secs(value.parse().ok()?);
+        std::time::Instant::now().checked_add(delay)?;
+        return Some(delay);
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(
+        date.duration_since(std::time::SystemTime::now())
+            .unwrap_or_default(),
+    )
+}
+
 /// Authenticated QQ `OpenAPI` client.
 #[derive(Clone)]
 pub struct OpenApiClient {
     client: Client,
     single_send_client: Client,
+    write_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     base_url: Url,
     tokens: TokenManager,
     upload_clients: Arc<Mutex<VecDeque<UploadClientCacheEntry>>>,
@@ -232,6 +268,7 @@ impl OpenApiClient {
         Ok(Self {
             client,
             single_send_client,
+            write_guard: None,
             base_url,
             tokens,
             upload_clients: Arc::new(Mutex::new(VecDeque::new())),
@@ -301,6 +338,51 @@ impl OpenApiClient {
         self.put_json(url, request).await
     }
 
+    /// Restrict the returned clone's single-send JSON POST, PUT and DELETE
+    /// requests. The guard runs after any asynchronous token refresh.
+    #[must_use]
+    pub fn with_write_guard(mut self, guard: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let previous = self.write_guard.take();
+        self.write_guard = Some(Arc::new(move || {
+            previous.as_ref().is_none_or(|check| check()) && guard()
+        }));
+        self
+    }
+
+    fn check_guarded_response(&self, response: &Response) -> Result<(), ApiError> {
+        // Deliver definitive rejections before a response body or refresh can stall.
+        // The next inventory GET handles token refresh without replaying the write.
+        let status = response.status();
+        if self.write_guard.is_some()
+            && matches!(
+                status,
+                StatusCode::ACCEPTED
+                    | StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::TOO_MANY_REQUESTS
+            )
+        {
+            return Err(ApiError::HttpStatus {
+                status,
+                code: None,
+                message: None,
+                trace_id: None,
+                retry_after: retry_after_delay(response),
+            });
+        }
+        Ok(())
+    }
+
+    async fn guarded_token(&self) -> Result<crate::AccessToken, ApiError> {
+        let token = self.tokens.access_token().await?;
+        if self.write_guard.as_ref().is_some_and(|guard| !guard()) {
+            return Err(ApiError::InvalidRequest(
+                "write cancelled before dispatch".into(),
+            ));
+        }
+        Ok(token)
+    }
+
     pub async fn panels(&self, request: &PanelListRequest) -> Result<PanelPage, ApiError> {
         request.validate().map_err(ApiError::InvalidPanelRequest)?;
         let mut url = self.endpoint(&["v2", "panels"])?;
@@ -313,7 +395,24 @@ impl OpenApiClient {
             url.query_pairs_mut()
                 .append_pair("limit", &limit.to_string());
         }
-        self.get_json(url).await
+        self.get_inventory_json(url).await
+    }
+
+    async fn get_inventory_json<T: DeserializeOwned>(&self, url: Url) -> Result<T, ApiError> {
+        let response = self
+            .send_authorized(|token| self.client.get(url.clone()).qqbot_token(token))
+            .await?;
+        let status = response.status();
+        if status.is_success() && status != StatusCode::OK {
+            return Err(ApiError::HttpStatus {
+                status,
+                code: None,
+                message: None,
+                trace_id: None,
+                retry_after: retry_after_delay(&response),
+            });
+        }
+        Self::decode(response).await
     }
 
     pub async fn create_panel(
@@ -322,11 +421,14 @@ impl OpenApiClient {
     ) -> Result<CreatePanelResponse, ApiError> {
         request.validate().map_err(ApiError::InvalidPanelRequest)?;
         let url = self.endpoint(&["v2", "panels"])?;
-        self.post_json(url, request).await
+        let created: CreatePanelResponse = self.post_json_once(url, request).await?;
+        panel_inventory::validate_panel_id(&created.panel_id)
+            .map_err(|_| panel_inventory::inconsistent("invalid QQ panel ID in create response"))?;
+        Ok(created)
     }
 
     pub async fn panel(&self, panel_id: &str) -> Result<PanelDetail, ApiError> {
-        validate_path_id("panel_id", panel_id)?;
+        panel_inventory::validate_panel_id(panel_id)?;
         let url = self.endpoint(&["v2", "panels", panel_id])?;
         self.get_json(url).await
     }
@@ -336,16 +438,16 @@ impl OpenApiClient {
         panel_id: &str,
         request: &UpdatePanelRequest,
     ) -> Result<PanelVersion, ApiError> {
-        validate_path_id("panel_id", panel_id)?;
+        panel_inventory::validate_panel_id(panel_id)?;
         request.validate().map_err(ApiError::InvalidPanelRequest)?;
         let url = self.endpoint(&["v2", "panels", panel_id])?;
-        self.put_json(url, request).await
+        self.put_json_once(url, request).await
     }
 
     pub async fn delete_panel(&self, panel_id: &str) -> Result<(), ApiError> {
-        validate_path_id("panel_id", panel_id)?;
+        panel_inventory::validate_panel_id(panel_id)?;
         let url = self.endpoint(&["v2", "panels", panel_id])?;
-        self.delete(url).await
+        self.delete_once(url).await
     }
 
     pub async fn update_panel_targets(
@@ -353,10 +455,10 @@ impl OpenApiClient {
         panel_id: &str,
         request: &UpdatePanelTargetsRequest,
     ) -> Result<(), ApiError> {
-        validate_path_id("panel_id", panel_id)?;
+        panel_inventory::validate_panel_id(panel_id)?;
         request.validate().map_err(ApiError::InvalidPanelRequest)?;
         let url = self.endpoint(&["v2", "panels", panel_id, "target"])?;
-        self.put_json_unit(url, request).await
+        self.put_json_unit_once(url, request).await
     }
 
     pub async fn create_guild_announcement(
@@ -1721,7 +1823,7 @@ impl OpenApiClient {
         T: DeserializeOwned,
         B: Serialize + ?Sized,
     {
-        let token = self.tokens.access_token().await?;
+        let token = self.guarded_token().await?;
         let response = self
             .single_send_client
             .post(url)
@@ -1730,6 +1832,7 @@ impl OpenApiClient {
             .send()
             .await
             .map_err(ApiError::Request)?;
+        self.check_guarded_response(&response)?;
         let unauthorized = response.status() == StatusCode::UNAUTHORIZED;
         let result = Self::decode(response).await;
         if unauthorized && self.tokens.refresh_if_current(&token).await.is_err() {
@@ -1742,7 +1845,7 @@ impl OpenApiClient {
     where
         B: Serialize + ?Sized,
     {
-        let token = self.tokens.access_token().await?;
+        let token = self.guarded_token().await?;
         let response = self
             .single_send_client
             .post(url)
@@ -1751,6 +1854,7 @@ impl OpenApiClient {
             .send()
             .await
             .map_err(ApiError::Request)?;
+        self.check_guarded_response(&response)?;
         let unauthorized = response.status() == StatusCode::UNAUTHORIZED;
         let result = Self::decode_unit(response).await;
         if unauthorized && self.tokens.refresh_if_current(&token).await.is_err() {
@@ -1834,7 +1938,7 @@ impl OpenApiClient {
         T: DeserializeOwned,
         B: Serialize + ?Sized,
     {
-        let token = self.tokens.access_token().await?;
+        let token = self.guarded_token().await?;
         let response = self
             .single_send_client
             .put(url)
@@ -1843,6 +1947,7 @@ impl OpenApiClient {
             .send()
             .await
             .map_err(ApiError::Request)?;
+        self.check_guarded_response(&response)?;
         let unauthorized = response.status() == StatusCode::UNAUTHORIZED;
         let result = Self::decode(response).await;
         if unauthorized && self.tokens.refresh_if_current(&token).await.is_err() {
@@ -1855,7 +1960,7 @@ impl OpenApiClient {
     where
         B: Serialize + ?Sized,
     {
-        let token = self.tokens.access_token().await?;
+        let token = self.guarded_token().await?;
         let response = self
             .single_send_client
             .put(url)
@@ -1864,6 +1969,7 @@ impl OpenApiClient {
             .send()
             .await
             .map_err(ApiError::Request)?;
+        self.check_guarded_response(&response)?;
         let unauthorized = response.status() == StatusCode::UNAUTHORIZED;
         let result = Self::decode_unit(response).await;
         if unauthorized && self.tokens.refresh_if_current(&token).await.is_err() {
@@ -1923,7 +2029,7 @@ impl OpenApiClient {
     }
 
     async fn delete_once(&self, url: Url) -> Result<(), ApiError> {
-        let token = self.tokens.access_token().await?;
+        let token = self.guarded_token().await?;
         let response = self
             .single_send_client
             .delete(url)
@@ -1931,6 +2037,7 @@ impl OpenApiClient {
             .send()
             .await
             .map_err(ApiError::Request)?;
+        self.check_guarded_response(&response)?;
         let unauthorized = response.status() == StatusCode::UNAUTHORIZED;
         let result = Self::decode_unit(response).await;
         if unauthorized && self.tokens.refresh_if_current(&token).await.is_err() {
@@ -1979,12 +2086,7 @@ impl OpenApiClient {
 
     async fn decode_presigned_unit(mut response: Response) -> Result<(), ApiError> {
         let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_secs);
+        let retry_after = retry_after_delay(&response);
         if response
             .content_length()
             .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -2015,19 +2117,7 @@ impl OpenApiClient {
         }
     }
 
-    async fn decode_bytes(mut response: Response) -> Result<Vec<u8>, ApiError> {
-        let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_secs);
-        let trace_header = response
-            .headers()
-            .get("x-tps-trace-id")
-            .and_then(|value| value.to_str().ok())
-            .map(ToOwned::to_owned);
+    async fn read_body(mut response: Response) -> Result<Vec<u8>, ApiError> {
         if response
             .content_length()
             .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -2041,6 +2131,23 @@ impl OpenApiClient {
             }
             bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
+
+    async fn decode_bytes(response: Response) -> Result<Vec<u8>, ApiError> {
+        let status = response.status();
+        let retry_after = retry_after_delay(&response);
+        let trace_header = response
+            .headers()
+            .get("x-tps-trace-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = match Self::read_body(response).await {
+            Ok(bytes) => bytes,
+            Err(error) if status.is_success() => return Err(error),
+            // A broken error body cannot invalidate the status and headers.
+            Err(_) => Vec::new(),
+        };
         let error_body = serde_json::from_slice::<ErrorBody>(&bytes).ok();
 
         if !status.is_success() {

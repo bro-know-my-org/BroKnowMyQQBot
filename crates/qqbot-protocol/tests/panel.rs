@@ -131,6 +131,15 @@ async fn client() -> (OpenApiClient, JoinHandle<()>, Arc<Observations>) {
         )
         .route("/v2/panels/{panel_id}/target", put(update_targets))
         .with_state(Arc::clone(&observations));
+    let (client, task) = serve(app).await;
+    (client, task, observations)
+}
+
+async fn serve(app: Router) -> (OpenApiClient, JoinHandle<()>) {
+    serve_with_api_url(app, None).await
+}
+
+async fn serve_with_api_url(app: Router, api_url: Option<Url>) -> (OpenApiClient, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -142,9 +151,8 @@ async fn client() -> (OpenApiClient, JoinHandle<()>, Arc<Observations>) {
         SecretString::from("secret".to_owned().into_boxed_str()),
     );
     (
-        OpenApiClient::with_base_url(base_url, tokens).unwrap(),
+        OpenApiClient::with_base_url(api_url.unwrap_or(base_url), tokens).unwrap(),
         server_task,
-        observations,
     )
 }
 
@@ -408,6 +416,7 @@ async fn rejects_invalid_panel_requests_before_authentication() {
             .await
             .map(|_| ()),
         client.delete_panel(" ").await,
+        client.delete_panel("..").await,
         client
             .update_panel_targets(
                 "",
@@ -840,5 +849,371 @@ fn validates_panel_boundaries_and_conditional_fields() {
             .unwrap_err(),
             expected
         );
+    }
+}
+
+fn mock_api() -> Router {
+    Router::new()
+        .route("/app/getAppAccessToken", post(token))
+        .with_state(Arc::new(Observations::default()))
+}
+
+#[tokio::test]
+async fn panel_writes_never_replay_or_follow_redirects() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let app = mock_api().fallback(move || async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+            (status, [("location", "/redirect"), ("retry-after", "13")])
+        });
+        let (client, task) = serve(app).await;
+        let create = group_create();
+        let targets = UpdatePanelTargetsRequest {
+            op: PanelTargetOperation::Add,
+            group_openids: create.group_openids.clone(),
+            user_openids: None,
+        };
+        for error in [
+            client.create_panel(&create).await.unwrap_err(),
+            client
+                .update_panel("id", &UpdatePanelRequest { panel: panel() })
+                .await
+                .unwrap_err(),
+            client
+                .update_panel_targets("id", &targets)
+                .await
+                .unwrap_err(),
+            client.delete_panel("id").await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, ApiError::HttpStatus { status: actual, .. } if actual == status)
+            );
+            assert_eq!(
+                error.retry_after(),
+                Some(std::time::Duration::from_secs(13))
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        task.abort();
+        assert!(task.await.is_err_and(|error| error.is_cancelled()));
+    }
+}
+
+#[tokio::test]
+async fn retry_after_accepts_http_date_and_ignores_invalid_delays() {
+    for (header, expected) in [
+        (
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            Some(std::time::Duration::ZERO),
+        ),
+        (
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            Some(std::time::Duration::ZERO),
+        ),
+        ("Sun Nov  6 08:49:37 1994", Some(std::time::Duration::ZERO)),
+        ("+42", None),
+        ("18446744073709551615", None),
+    ] {
+        let app = mock_api().fallback(move || async move {
+            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", header)])
+        });
+        let (client, task) = serve(app).await;
+        let error = client.delete_panel("id").await.unwrap_err();
+        assert!(matches!(
+            error,
+            ApiError::HttpStatus {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ..
+            }
+        ));
+        assert_eq!(error.retry_after(), expected);
+        task.abort();
+        assert!(task.await.is_err_and(|error| error.is_cancelled()));
+    }
+}
+
+fn record(scope: &str, id: &str) -> Value {
+    let target = if scope == "group" { "specific" } else { "all" };
+    json!({"scope":scope, "panel_id":id, "target_type":target, "panel":{}, "version":1})
+}
+
+fn page(records: Vec<Value>, cursor: &str) -> Value {
+    let mut result = json!({"next_cursor":cursor, "is_end":cursor.is_empty()});
+    result["records"] = Value::Array(records);
+    result
+}
+
+async fn inventory(
+    pages: Vec<Value>,
+    detail: Value,
+) -> Result<Vec<qqbot_protocol::PanelDetail>, ApiError> {
+    let pages = Arc::new(Mutex::new(std::collections::VecDeque::from(pages)));
+    let app = mock_api()
+        .route(
+            "/v2/panels",
+            get(
+                move |Query(query): Query<HashMap<String, String>>| async move {
+                    let scope = &query["scope"];
+                    Json(if scope == "group" {
+                        pages.lock().await.pop_front().unwrap()
+                    } else {
+                        page(vec![record(scope, scope)], "")
+                    })
+                },
+            ),
+        )
+        .route(
+            "/v2/panels/{id}",
+            get(move |Path(id): Path<String>| async move {
+                Json(match id.as_str() {
+                    "c2c" | "channel" | "dm" => record(&id, &id),
+                    _ => detail,
+                })
+            }),
+        );
+    let (client, task) = serve(app).await;
+    let result = client.panel_inventory().await;
+    task.abort();
+    assert!(task.await.is_err_and(|error| error.is_cancelled()));
+    result
+}
+
+#[tokio::test]
+async fn inventory_rejects_pending_and_partial_pages() {
+    for status in [StatusCode::ACCEPTED, StatusCode::PARTIAL_CONTENT] {
+        let app = mock_api().fallback(move || async move {
+            (
+                status,
+                Json(json!({"records":[],"next_cursor":"","is_end":true})),
+            )
+        });
+        let (client, task) = serve(app).await;
+        assert!(
+            matches!(client.panel_inventory().await, Err(ApiError::HttpStatus {status: actual, ..}) if actual == status)
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn inventory_checks_all_scopes_and_group_completeness() {
+    let listed = record("group", "target");
+    let pages = vec![page(vec![listed.clone()], "")];
+    for count in [0, 999, 1000] {
+        let mut detail = listed.clone();
+        detail["user_openids"] = json!([]);
+        detail["group_openids"] = json!((0..count).map(|n| n.to_string()).collect::<Vec<_>>());
+        let result = inventory(pages.clone(), detail).await;
+        if count == 1000 {
+            assert!(matches!(result, Err(ApiError::Decode(_))));
+        } else {
+            let details = result.unwrap();
+            assert_eq!(details.len(), 4);
+            assert_eq!(details[1].group_openids.len(), count);
+        }
+    }
+    for patch in [
+        json!({}),
+        json!({"group_openids":null}),
+        json!({"group_openids":["a", "a"]}),
+        json!({"group_openids":["bad id"]}),
+        json!({"group_openids":[], "version":2}),
+        json!({"group_openids":[], "panel_id":"unexpected"}),
+        json!({"group_openids":[], "user_openids":["user"]}),
+        json!({"group_openids":[], "panel":{"remark":"changed"}}),
+    ] {
+        let mut detail = listed.clone();
+        detail
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(matches!(
+            inventory(pages.clone(), detail).await,
+            Err(ApiError::Decode(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn inventory_rejects_bad_cursors_and_conflicting_records() {
+    let listed = record("group", "target");
+    let first = page(vec![listed.clone()], "next");
+    for pages in [
+        vec![page(vec![], "next")],
+        vec![json!({"records":[listed], "next_cursor":"", "is_end":false})],
+        vec![json!({"records":[listed], "next_cursor":"more", "is_end":true})],
+        vec![page(vec![listed.clone()], " ")],
+        vec![first.clone(), page(vec![record("group", "other")], "next")],
+        vec![first.clone(), page(vec![listed.clone()], "")],
+        vec![page(vec![record("group", "c2c")], "")],
+        vec![page(vec![record("dm", "different")], "")],
+    ] {
+        assert!(matches!(
+            inventory(pages, Value::Null).await,
+            Err(ApiError::Decode(error)) if error.to_string().contains("QQ panel pagination")
+                || error.to_string().contains("QQ panel record")
+        ));
+    }
+}
+
+#[tokio::test]
+async fn inventory_forwards_opaque_cursors_within_one_scope() {
+    let app = mock_api()
+        .route(
+            "/v2/panels",
+            get(|Query(query): Query<HashMap<String, String>>| async move {
+                Json(
+                    match (
+                        query["scope"].as_str(),
+                        query.get("cursor").map(String::as_str),
+                    ) {
+                        ("group", None) => page(vec![record("group", "first")], "+/=&"),
+                        ("group", Some("+/=&")) => page(vec![record("group", "last")], ""),
+                        (_, None) => page(vec![], ""),
+                        _ => panic!("unexpected cursor"),
+                    },
+                )
+            }),
+        )
+        .route(
+            "/v2/panels/{id}",
+            get(|Path(id): Path<String>| async move {
+                let mut detail = record("group", &id);
+                detail["group_openids"] = json!([id]);
+                Json(detail)
+            }),
+        );
+    let (client, task) = serve(app).await;
+    let details = client.panel_inventory().await.unwrap();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0].group_openids, ["first"]);
+    assert_eq!(details[1].group_openids, ["last"]);
+    task.abort();
+    assert!(task.await.is_err_and(|error| error.is_cancelled()));
+}
+
+#[tokio::test]
+async fn panel_create_does_not_replay_after_disconnect() {
+    use axum::body::Body;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let app = mock_api().fallback(move |Json(_): Json<Value>| async move {
+        observed.fetch_add(1, Ordering::SeqCst);
+        // Close the connection before the advertised response has arrived.
+        let partial = Body::from_stream(Body::from("{").into_data_stream());
+        ([("content-length", "40")], partial)
+    });
+    let (client, task) = serve(app).await;
+    assert!(matches!(
+        client.create_panel(&group_create()).await,
+        Err(ApiError::Request(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    task.abort();
+    assert!(task.await.is_err_and(|error| error.is_cancelled()));
+}
+
+fn group_create() -> CreatePanelRequest {
+    CreatePanelRequest {
+        scope: PanelScope::Group,
+        target_type: PanelTargetType::Specific,
+        group_openids: Some(vec!["group".into()]),
+        user_openids: None,
+        panel: panel(),
+    }
+}
+
+#[tokio::test]
+async fn invalid_created_panel_ids_are_response_errors() {
+    for id in ["", ".", "..", "with space", "bad\0id"] {
+        let app = mock_api().fallback(move || async move { Json(json!({"panel_id":id})) });
+        let (client, task) = serve(app).await;
+        assert!(matches!(
+            client.create_panel(&group_create()).await,
+            Err(ApiError::Decode(_))
+        ));
+        task.abort();
+        assert!(task.await.is_err_and(|error| error.is_cancelled()));
+    }
+}
+
+#[tokio::test]
+async fn write_guard_prevents_upload_completion() {
+    use qqbot_protocol::{DecimalBytes, UploadPartFinishRequest};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let app = mock_api().fallback(move || async move {
+        observed.fetch_add(1, Ordering::SeqCst);
+        StatusCode::NO_CONTENT
+    });
+    let (client, task) = serve(app).await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let guard = Arc::clone(&checks);
+    let client = client.with_write_guard(move || {
+        guard.fetch_add(1, Ordering::SeqCst);
+        false
+    });
+    let client = client.with_write_guard(|| true);
+    let part = UploadPartFinishRequest {
+        upload_id: "upload-id".into(),
+        part_index: 0,
+        block_size: DecimalBytes::new("block_size", "5").unwrap(),
+        md5: "d".repeat(32),
+    };
+    for result in [
+        client.finish_group_upload_part("group", &part).await,
+        client.finish_c2c_upload_part("user", &part).await,
+    ] {
+        assert!(matches!(result, Err(ApiError::InvalidRequest(_))));
+    }
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    task.abort();
+    assert!(task.await.is_err_and(|error| error.is_cancelled()));
+}
+
+#[tokio::test]
+async fn error_body_failures_preserve_http_status_and_retry_after() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for (status, length) in [(429, 40), (401, 1_048_577)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let response = format!(
+                "HTTP/1.1 {status} Error\r\nContent-Length: {length}\r\nRetry-After: 60\r\nX-Tps-Trace-Id: trace\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            if status == 401 {
+                let mut body = br#"{"code":401,"message":"too large"}"#.to_vec();
+                body.resize(length, b' ');
+                // The client can close as soon as it reads Content-Length.
+                let _ = socket.write_all(&body).await;
+            } else {
+                socket.write_all(b"{").await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let (client, task) = serve_with_api_url(mock_api(), Some(base_url)).await;
+        let error = client.delete_panel("id").await.unwrap_err();
+        assert_eq!(
+            error.retry_after(),
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert!(
+            matches!(error, ApiError::HttpStatus {status: actual, code: None, message: None, trace_id: Some(trace), ..} if actual.as_u16() == status && trace == "trace")
+        );
+        server.await.unwrap();
+        task.abort();
+        assert!(task.await.is_err_and(|error| error.is_cancelled()));
     }
 }

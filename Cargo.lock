@@ -2067,6 +2067,7 @@ dependencies = [
  "base64",
  "bitflags",
  "chrono",
+ "httpdate",
  "rcgen",
  "reqwest",
  "secrecy",
