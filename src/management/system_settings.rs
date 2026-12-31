@@ -81,7 +81,10 @@ fn selected(config: &BotConfig) -> (Connections, Global) {
     let files = &config.logging.files;
     (
         Connections {
-            qq: config.qq.clone(),
+            qq: QqConfig {
+                group_panels: Vec::new(),
+                ..config.qq.clone()
+            },
             onebot11: config.onebot11.clone(),
         },
         Global {
@@ -179,7 +182,7 @@ fn update(config_file: &Path, request: Request) -> Result<Value, ManagementError
             expected_revision,
             settings,
         } => {
-            if !safe_connections(&settings) {
+            if !settings.qq.group_panels.is_empty() || !safe_connections(&settings) {
                 return Err(ManagementError::InvalidSystemSettings);
             }
             (expected_revision, toml::Value::try_from(settings))

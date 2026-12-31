@@ -241,7 +241,18 @@ impl BotConfig {
         }
     }
 
+    fn validate_group_panels(&self) -> Result<(), ConfigError> {
+        if !self.qq.group_panels.is_empty() && !persistent_panel_database(&self.plugins.database) {
+            return Err(ConfigError::InvalidValue(
+                "qq.group_panels requires a persistent plugin database path".into(),
+            ));
+        }
+        crate::group_panels::validate(&self.qq)
+            .map_err(|message| ConfigError::InvalidValue(message.to_owned()))
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_group_panels()?;
         plugin_api::validate_command_prefix(&self.commands.prefix)
             .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
         if !self.qq.enabled && !self.onebot11.enabled {
@@ -375,6 +386,33 @@ fn configured_max_event_bytes(config: &BotConfig) -> usize {
         maximum = maximum.max(config.onebot11.max_message_bytes);
     }
     maximum.saturating_mul(EVENT_ENVELOPE_MEMORY_MULTIPLIER)
+}
+
+pub(crate) fn persistent_panel_database(database: &std::path::Path) -> bool {
+    !(database.as_os_str().is_empty()
+        || (database
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"file:")
+            && database.to_str().is_none())
+        || database == std::path::Path::new(":memory:")
+        || database
+            .to_str()
+            .and_then(|path| path.strip_prefix("file:"))
+            .is_some_and(|uri| {
+                let uri = uri.split('#').next().unwrap_or_default();
+                let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
+                uri.contains("%00")
+                    || matches!(name, "" | "//" | "//localhost")
+                    || url::form_urlencoded::parse(
+                        format!("name={}", name.replace('&', "%26")).as_bytes(),
+                    )
+                    .any(|(_, value)| value == ":memory:")
+                    || url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| {
+                        (k == "mode" && !matches!(v.as_ref(), "rw" | "rwc"))
+                            || matches!(k.as_ref(), "vfs" | "nolock" | "immutable")
+                    })
+            }))
 }
 
 fn validate_runtime_config(config: &BotConfig) -> Result<(), ConfigError> {

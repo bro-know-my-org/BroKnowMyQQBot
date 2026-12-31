@@ -7,6 +7,7 @@ mod bootstrap;
 mod browser;
 mod cli;
 mod config;
+mod group_panels;
 mod logging;
 mod management;
 mod plugin_configuration;

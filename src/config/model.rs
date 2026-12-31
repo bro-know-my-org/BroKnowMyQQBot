@@ -52,11 +52,14 @@ pub(crate) struct QqConfig {
     pub(crate) audio_live_member_events: bool,
     pub(crate) check_only: bool,
     pub(crate) webhook: QqWebhookConfig,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) group_panels: Vec<crate::group_panels::Binding>,
 }
 
 impl Default for QqConfig {
     fn default() -> Self {
         Self {
+            group_panels: Vec::new(),
             enabled: true,
             environment: "production".to_owned(),
             transport: "websocket".to_owned(),
