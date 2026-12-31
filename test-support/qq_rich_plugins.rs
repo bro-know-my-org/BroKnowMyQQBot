@@ -45,6 +45,8 @@ use url::Url;
 
 #[path = "qq_rich_plugins/concurrency.rs"]
 mod concurrency;
+#[path = "qq_rich_plugins/group_panel.rs"]
+mod group_panel;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -269,21 +271,16 @@ impl StaticPlugin for OtherPlugin {
     }
 }
 
-struct Harness {
+struct MockSession {
+    mock: Arc<MockQq>,
     input: mpsc::Sender<EventEnvelope>,
-    handled: mpsc::UnboundedReceiver<String>,
-    api: Arc<MockQq>,
-    adapter_id: AdapterId,
-    observed: Arc<ObservedPlugin>,
-    slow_http: Arc<concurrency::SlowHttp>,
-    other: Arc<OtherPlugin>,
-    shutdown: ShutdownHandle,
-    runtime: JoinHandle<()>,
+    handled_rx: mpsc::UnboundedReceiver<String>,
+    adapter: Arc<InputAdapter>,
     server: JoinHandle<()>,
 }
 
-impl Harness {
-    async fn new(inner: Arc<dyn StaticPlugin>, deny_ack: bool) -> Self {
+impl MockSession {
+    async fn start() -> Self {
         let mock: Arc<MockQq> = Arc::default();
         let router = Router::new()
             .route("/app/getAppAccessToken", post(token))
@@ -310,6 +307,38 @@ impl Harness {
             input: tokio::sync::Mutex::new(rx),
             handled,
         });
+        Self {
+            mock,
+            input,
+            handled_rx,
+            adapter,
+            server,
+        }
+    }
+}
+
+struct Harness {
+    input: mpsc::Sender<EventEnvelope>,
+    handled: mpsc::UnboundedReceiver<String>,
+    api: Arc<MockQq>,
+    adapter_id: AdapterId,
+    observed: Arc<ObservedPlugin>,
+    slow_http: Arc<concurrency::SlowHttp>,
+    other: Arc<OtherPlugin>,
+    shutdown: ShutdownHandle,
+    runtime: JoinHandle<()>,
+    server: JoinHandle<()>,
+}
+
+impl Harness {
+    async fn new(inner: Arc<dyn StaticPlugin>, deny_ack: bool) -> Self {
+        let MockSession {
+            mock,
+            input,
+            handled_rx,
+            adapter,
+            server,
+        } = MockSession::start().await;
         let manifest = concurrency::test_manifest(inner.manifest().clone());
         let observed = Arc::new(ObservedPlugin {
             inner,

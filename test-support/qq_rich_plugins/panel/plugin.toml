@@ -1,0 +1,29 @@
+manifest_version = 1
+id = "dev.bkm.panel-test"
+version = "0.1.0"
+protocol = ">=1.10,<2"
+entry = "component.wasm"
+
+[metadata]
+default_locale = "zh-CN"
+
+[metadata.locales.zh-CN]
+name = "反馈"
+description = "群指令面板测试"
+
+[[subscriptions]]
+id = "messages"
+event = "message.created"
+scopes = ["group"]
+
+[[commands]]
+name = "查反馈"
+description = "查看待处理的玩家反馈"
+audience = "admin"
+
+[commands.qq_group_panel]
+description = "查看待处理反馈"
+only_admin = true
+
+[permissions]
+actions = ["message.reply"]
