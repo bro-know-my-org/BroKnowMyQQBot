@@ -8,6 +8,7 @@ mod media;
 mod observation;
 #[cfg(test)]
 mod observation_tests;
+mod panel;
 mod qq;
 mod qq_callbacks;
 mod qq_keyboard;
@@ -199,6 +200,7 @@ impl TrustedPlatformQuery {
 
 #[derive(Clone)]
 pub struct StaticPluginHost {
+    panels: Arc<panel::PanelCatalog>,
     command_prefix: Arc<RwLock<String>>,
     name: String,
     store: PluginStore,
@@ -217,6 +219,7 @@ impl std::fmt::Debug for StaticPluginHost {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("StaticPluginHost")
+            .field("panels", &"shared catalog")
             .field("command_prefix", &self.command_prefix())
             .field("name", &self.name)
             .field("store", &self.store)
@@ -271,6 +274,7 @@ impl Drop for UpgradeStateRollback<'_> {
 impl StaticPluginHost {
     pub fn new(store: PluginStore) -> Self {
         Self {
+            panels: Arc::default(),
             command_prefix: Arc::new(RwLock::new(plugin_api::DEFAULT_COMMAND_PREFIX.to_owned())),
             name: "plugin-host".to_owned(),
             store,
@@ -297,12 +301,15 @@ impl StaticPluginHost {
     /// Shared by Host clones; existing invocation snapshots remain unchanged.
     pub fn set_command_prefix(&self, prefix: &str) -> Result<(), plugin_api::InvalidCommandPrefix> {
         plugin_api::validate_command_prefix(prefix)?;
-        prefix.clone_into(
-            &mut self
-                .command_prefix
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let mut current = self
+            .command_prefix
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != prefix {
+            prefix.clone_into(&mut current);
+            drop(current);
+            self.panels.changed();
+        }
         Ok(())
     }
 
@@ -382,6 +389,7 @@ impl StaticPluginHost {
             .collect::<BTreeSet<_>>();
         let execution = InvocationGate::new(&manifest);
         let registered = Arc::new(RegisteredPlugin {
+            panels: Arc::clone(&self.panels),
             plugin,
             manifest,
             instance_id,
@@ -421,6 +429,7 @@ impl StaticPluginHost {
             self.command_names.extend(command.aliases.iter().cloned());
         }
         info!(plugin_id = %registered.manifest.id, instance_id = registered.instance_id, "registered plugin");
+        self.panels.register(&registered);
         self.plugins.push(registered);
         Ok(())
     }
@@ -689,6 +698,7 @@ impl StaticPluginHost {
             .collect::<BTreeSet<_>>();
         let execution = InvocationGate::new(&manifest);
         let candidate = Arc::new(RegisteredPlugin {
+            panels: Arc::clone(&self.panels),
             plugin,
             manifest,
             instance_id: instance_id.to_owned(),
@@ -778,6 +788,7 @@ impl StaticPluginHost {
         candidate.set_state(PluginInstanceState::Ready)?;
         state_rollback.finish();
         self.plugins[index] = Arc::clone(&candidate);
+        self.panels.replace(&old, &candidate);
         self.rebuild_command_names();
         self.assets.remove_instance(instance_id);
         if let Err(error) = self.resume_pending_schedules(&candidate) {
@@ -2036,6 +2047,15 @@ impl StaticPluginHost {
     /// Drains all ready plugin instances, stops scheduled work, and invokes
     /// each plugin's bounded BPP shutdown lifecycle hook.
     pub async fn shutdown(&self) -> Result<(), PluginHostError> {
+        struct Drain<'a>(&'a panel::PanelCatalog);
+        impl Drop for Drain<'_> {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+
+        self.panels.begin();
+        let _drain = Drain(&self.panels);
         let mut first_error = None;
         for plugin in &self.plugins {
             if let Err(error) = self.set_instance_enabled(&plugin.instance_id, false).await {
@@ -2045,6 +2065,7 @@ impl StaticPluginHost {
             }
             self.assets.remove_instance(&plugin.instance_id);
         }
+        self.panels.shutdown();
         first_error.map_or(Ok(()), Err)
     }
 
@@ -2357,6 +2378,7 @@ fn message_target_partition_key(target: &MessageTarget) -> String {
 }
 
 struct RegisteredPlugin {
+    panels: Arc<panel::PanelCatalog>,
     plugin: Arc<dyn StaticPlugin>,
     manifest: PluginManifest,
     instance_id: String,
@@ -2429,7 +2451,15 @@ impl RegisteredPlugin {
         {
             return Err(self.unexpected_state(PluginInstanceState::Disabled));
         }
+        // Lifecycle transitions signal on entry and after commit/rollback.
+        // A runtime circuit can also disable a Ready guest independently.
+        let disabled =
+            lifecycle.state == PluginInstanceState::Ready && state == PluginInstanceState::Disabled;
         lifecycle.state = state;
+        drop(lifecycle);
+        if disabled {
+            self.panels.changed();
+        }
         Ok(())
     }
 
@@ -2928,6 +2958,7 @@ mod tests {
         let manifest = plugin.manifest().clone();
         let execution = InvocationGate::new(&manifest);
         RegisteredPlugin {
+            panels: Arc::default(),
             manifest,
             plugin,
             instance_id: "dev.bkm.ping/test".to_owned(),

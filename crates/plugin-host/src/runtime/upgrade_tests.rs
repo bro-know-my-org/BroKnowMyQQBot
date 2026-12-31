@@ -18,6 +18,7 @@ struct UpgradeProbe {
     starts: AtomicUsize,
     stops: AtomicUsize,
     health_checks: AtomicUsize,
+    release_health: Option<tokio::sync::Notify>,
 }
 
 impl UpgradeProbe {
@@ -32,6 +33,7 @@ impl UpgradeProbe {
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
             health_checks: AtomicUsize::new(0),
+            release_health: None,
         })
     }
 }
@@ -53,6 +55,9 @@ impl StaticPlugin for UpgradeProbe {
 
     async fn health(&self) -> Result<HealthStatus, PluginError> {
         self.health_checks.fetch_add(1, Ordering::SeqCst);
+        if let Some(release) = &self.release_health {
+            release.notified().await;
+        }
         match self.activation {
             Activation::PendingHealth => std::future::pending().await,
             Activation::FailHealth => Ok(HealthStatus::Degraded),
@@ -122,17 +127,22 @@ async fn upgrade_fixture(store: PluginStore) -> (StaticPluginHost, Arc<UpgradePr
 }
 
 #[tokio::test]
-async fn cancelled_upgrade_restores_persisted_state_and_never_reuses_old_guest() {
+async fn cancelled_upgrade_restores_persisted_state_notifies_panel_and_never_reuses_old_guest() {
     for activation in [Activation::PendingInit, Activation::PendingHealth] {
         let path = std::env::temp_dir().join(format!("bkm-upgrade-{}.db", Uuid::new_v4()));
         let store = PluginStore::open(&path).unwrap();
         let (mut host, old) = upgrade_fixture(store.clone()).await;
         let original = store.snapshot("upgrade").unwrap();
         let candidate = UpgradeProbe::new(2, activation);
+        let observer = host.clone();
+        let mut generation = observer.panel_generation();
         {
             let upgrade = host.upgrade_trusted("upgrade", candidate.clone(), BTreeMap::new());
             tokio::pin!(upgrade);
             assert!(futures_util::poll!(&mut upgrade).is_pending());
+            assert!(generation.has_changed().unwrap());
+            generation.borrow_and_update();
+            assert!(observer.panel_commands().is_none());
             assert_eq!(store.snapshot("upgrade").unwrap()["value"].value, b"v2");
             assert_eq!(candidate.starts.load(Ordering::SeqCst), 1);
             assert_eq!(
@@ -141,6 +151,9 @@ async fn cancelled_upgrade_restores_persisted_state_and_never_reuses_old_guest()
             );
         }
         assert_eq!(store.snapshot("upgrade").unwrap(), original);
+        assert!(generation.has_changed().unwrap());
+        assert_eq!(observer.panel_commands(), Some(Vec::new()));
+        drop(observer);
         // A separate SQLite connection checks that rollback was durably committed.
         assert_eq!(
             PluginStore::open(&path)
@@ -235,4 +248,43 @@ async fn successful_upgrade_keeps_migrated_state_and_publishes_candidate() {
     assert_eq!(old.starts.load(Ordering::SeqCst), 1);
     assert_eq!(old.stops.load(Ordering::SeqCst), 1);
     assert_eq!(candidate.stops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn panel_observer_sees_old_commands_after_rollback_and_new_commands_after_upgrade() {
+    let (mut host, _) = upgrade_fixture(PluginStore::in_memory().unwrap()).await;
+    let observer = host.clone();
+    let mut generation = observer.panel_generation();
+    let before = observer.panel_commands().unwrap();
+    assert_eq!(before.len(), 1);
+    for (activation, name) in [
+        (Activation::FailHealth, "failed-ping"),
+        (Activation::Ready, "new-ping"),
+    ] {
+        let mut candidate = UpgradeProbe::new(1, activation);
+        let command = &mut Arc::get_mut(&mut candidate).unwrap().manifest.commands[0];
+        command.name = name.into();
+        command.aliases = vec!["alias".into()];
+        Arc::get_mut(&mut candidate).unwrap().release_health = Some(tokio::sync::Notify::new());
+        let upgrade = host.upgrade_trusted("upgrade", candidate.clone(), BTreeMap::new());
+        tokio::pin!(upgrade);
+        assert!(futures_util::poll!(&mut upgrade).is_pending());
+        assert!(generation.has_changed().unwrap());
+        generation.borrow_and_update();
+        assert!(observer.panel_commands().is_none());
+        assert_eq!(candidate.health_checks.load(Ordering::SeqCst), 1);
+        candidate.release_health.as_ref().unwrap().notify_one();
+        let result = upgrade.await;
+        assert!(generation.has_changed().unwrap());
+        generation.borrow_and_update();
+        let after = observer.panel_commands().unwrap();
+        if activation == Activation::FailHealth {
+            assert!(result.is_err());
+            assert_eq!(after, before);
+        } else {
+            result.unwrap();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].2.name, name);
+        }
+    }
 }

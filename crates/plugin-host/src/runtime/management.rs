@@ -26,6 +26,7 @@ impl<'a> LifecycleTransition<'a> {
     ) -> Result<Self, PluginHostError> {
         let previous = plugin.state()?;
         plugin.begin_draining()?;
+        host.panels.begin();
         Ok(Self {
             host: host.clone(),
             plugin,
@@ -63,6 +64,7 @@ impl Drop for LifecycleTransition<'_> {
                 }
             }
         }
+        self.host.panels.finish();
     }
 }
 
@@ -161,8 +163,13 @@ impl StaticPluginHost {
     /// the terminal state, so queued dispatches cannot re-enter the guest.
     pub async fn unregister_instance(&mut self, instance_id: &str) -> Result<(), PluginHostError> {
         self.retire_instance(instance_id).await?;
-        self.plugins
-            .retain(|plugin| plugin.instance_id != instance_id);
+        if let Some(index) = self
+            .plugins
+            .iter()
+            .position(|plugin| plugin.instance_id == instance_id)
+        {
+            self.panels.unregister(&self.plugins.remove(index));
+        }
         self.instances.remove(instance_id);
         self.rebuild_command_names();
         Ok(())

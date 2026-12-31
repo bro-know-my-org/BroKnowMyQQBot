@@ -90,6 +90,7 @@ impl StaticPlugin for Probe {
 
 fn probe() -> Arc<Probe> {
     let mut manifest = builtin_plugins::PingPlugin::default().manifest().clone();
+    manifest.commands[0].qq_group_panel = None;
     manifest.subscriptions[0].event = "schedule.triggered".to_owned();
     manifest.subscriptions[0].scopes.clear();
     manifest.permissions.scheduler = true;
@@ -331,11 +332,17 @@ async fn cancelling_shutdown_preserves_schedules_for_instances_not_yet_drained()
             None
         };
         let execution = plugin.execution.acquire("active".to_owned()).await.unwrap();
+        let before = host.panel_commands().unwrap();
+        let mut generation = host.panel_generation();
         {
             let shutdown = host.shutdown();
             tokio::pin!(shutdown);
             assert!(futures_util::poll!(&mut shutdown).is_pending());
+            assert!(host.panel_commands().is_none());
+            generation.borrow_and_update();
         }
+        assert!(generation.has_changed().unwrap());
+        assert_eq!(host.panel_commands().unwrap(), before);
         assert_eq!(plugin.state().unwrap(), PluginInstanceState::Ready);
         assert!(
             host.schedule_handles()
@@ -931,4 +938,157 @@ async fn status_never_waits_for_a_config_or_lifecycle_writer() {
         assert!(host.instance_statuses(1).is_err());
     }
     host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn panel_catalog_follows_committed_membership_grants_prefix_and_shutdown() {
+    let mut host = StaticPluginHost::new(PluginStore::in_memory().unwrap());
+    let observer = host.clone();
+    let mut generation = observer.panel_generation();
+    let ping = Arc::new(builtin_plugins::PingPlugin::default());
+    host.register(ping.clone(), "ping", BTreeMap::new(), BTreeSet::new())
+        .await
+        .unwrap();
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(observer.panel_commands(), Some(Vec::new()));
+    host.unregister_instance("ping").await.unwrap();
+    generation.borrow_and_update();
+    host.register_trusted(ping.clone(), "ping", BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(generation.has_changed().unwrap());
+    let expected = vec![(
+        "dev.bkm.ping".to_owned(),
+        "ping".to_owned(),
+        ping.manifest().commands[0].clone(),
+    )];
+    assert_eq!(observer.panel_commands().unwrap(), expected);
+    generation.borrow_and_update();
+    host.unregister_instance("ping").await.unwrap();
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(observer.panel_commands(), Some(Vec::new()));
+    generation.borrow_and_update();
+    host.register_trusted(ping, "ping", BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(observer.panel_commands().unwrap(), expected);
+    generation.borrow_and_update();
+    host.set_command_prefix("/").unwrap();
+    assert!(host.set_command_prefix(" ").is_err());
+    host.set_instance_enabled("ping", true).await.unwrap();
+    assert!(!generation.has_changed().unwrap());
+    for prefix in ["!", "/"] {
+        host.set_command_prefix(prefix).unwrap();
+        assert!(generation.has_changed().unwrap());
+        assert_eq!(observer.command_prefix(), prefix);
+        generation.borrow_and_update();
+    }
+    host.set_instance_enabled("ping", false).await.unwrap();
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(observer.panel_commands(), Some(Vec::new()));
+    generation.borrow_and_update();
+    host.set_instance_enabled("ping", true).await.unwrap();
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(observer.panel_commands().unwrap(), expected);
+    generation.borrow_and_update();
+    host.shutdown().await.unwrap();
+    assert!(generation.has_changed().unwrap());
+    assert!(observer.panel_commands().is_none());
+}
+
+#[tokio::test]
+async fn panel_snapshot_waits_for_config_commit_and_runtime_trap_removes_command() {
+    let (host, probe) = fixture().await;
+    let mut generation = host.panel_generation();
+    probe.block_validation.store(true, Ordering::SeqCst);
+    probe.block_init.store(true, Ordering::SeqCst);
+    let config = BTreeMap::from([("revision".to_owned(), Value::from(2))]);
+    let update = host.update_config("fixture", config.clone());
+    tokio::pin!(update);
+    assert!(futures_util::poll!(&mut update).is_pending());
+    assert!(generation.has_changed().unwrap());
+    generation.borrow_and_update();
+    assert!(host.panel_commands().is_none());
+    probe.release.notify_one();
+    assert!(futures_util::poll!(&mut update).is_pending());
+    assert_eq!(probe.starts.load(Ordering::SeqCst), 2);
+    assert!(host.panel_commands().is_none());
+    generation.borrow_and_update();
+    probe.release.notify_one();
+    update.await.unwrap();
+    assert_eq!(host.plugins[0].config_snapshot().unwrap(), config);
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(host.panel_commands().unwrap().len(), 1);
+    generation.borrow_and_update();
+    probe.release.notify_one();
+    host.deliver_with_retry(
+        &host.plugins[0],
+        ExecutionOrigin::Scheduled { adapter_id: "test" },
+        PluginEventEnvelope {
+            protocol_version: BPP_VERSION.to_owned(),
+            event_id: "trap".into(),
+            delivery_id: "delivery".into(),
+            invocation_id: "invocation".into(),
+            occurred_at_ms: None,
+            received_at_ms: now_ms(),
+            adapter_id: "test".into(),
+            event_type: "message".into(),
+            trace_id: None,
+            payload: Value::Null,
+            extensions: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(host.panel_commands(), Some(Vec::new()));
+    assert!(host.store.circuit_open("fixture").unwrap());
+    host.store
+        .recover_dead_letters("fixture", now_ms())
+        .unwrap();
+    assert!(!host.store.circuit_open("fixture").unwrap());
+    assert_eq!(host.panel_commands(), Some(Vec::new()));
+    // Recovery requires a fresh guest. A DB edit alone cannot revive the old one.
+    let mut restarted = StaticPluginHost::new(host.store.clone());
+    let fresh = Arc::new(builtin_plugins::PingPlugin::default());
+    restarted
+        .register_trusted(fresh, "fixture", BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(restarted.panel_commands().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn panel_catalog_recovers_after_temporary_and_conflicting_clones_drop() {
+    let mut host = StaticPluginHost::new(PluginStore::in_memory().unwrap());
+    let mut conflicting = host.clone();
+    let mut temporary = host.clone();
+    temporary
+        .register_trusted(probe(), "temporary", BTreeMap::new())
+        .await
+        .unwrap();
+    let mut generation = host.panel_generation();
+    assert_eq!(host.panel_commands().unwrap().len(), 1);
+    drop(temporary);
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(host.panel_commands(), Some(Vec::new()));
+
+    host.register_trusted(probe(), "shared", BTreeMap::new())
+        .await
+        .unwrap();
+    let expected = host.panel_commands().unwrap();
+    assert_eq!(expected.len(), 1);
+    let mut other = probe();
+    Arc::get_mut(&mut other).unwrap().manifest.commands[0].description = "other".into();
+    conflicting
+        .register_trusted(other, "shared", BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(host.panel_commands().is_none());
+    assert!(conflicting.panel_commands().is_none());
+    generation.borrow_and_update();
+    drop(conflicting);
+    assert!(generation.has_changed().unwrap());
+    assert_eq!(host.panel_commands().unwrap(), expected);
 }
