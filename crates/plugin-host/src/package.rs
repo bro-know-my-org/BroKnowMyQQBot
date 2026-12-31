@@ -131,8 +131,7 @@ impl ValidatedPluginPackage {
         }
         let manifest_source =
             std::str::from_utf8(manifest_bytes).map_err(|_| PluginPackageError::ManifestNotUtf8)?;
-        let manifest = PluginManifest::from_toml(manifest_source)
-            .map_err(|error| PluginPackageError::Manifest(error.to_string()))?;
+        let manifest = PluginManifest::from_toml(manifest_source).map_err(manifest_error)?;
         let component = required_file(&files, "component.wasm")?;
         if !wasmparser::Parser::is_component(component)
             || wasmparser::Validator::new()
@@ -234,6 +233,10 @@ pub enum PluginPackageError {
     ManifestNotUtf8,
     #[error("plugin manifest is invalid: {0}")]
     Manifest(String),
+    #[error("plugin requires BPP `{required}`, host provides `{host}`")]
+    IncompatibleProtocol { required: String, host: String },
+    #[error("manifest feature requires a protocol range excluding versions before BPP {0}")]
+    FeatureRequiresProtocol(&'static str),
     #[error("component.wasm is not a WebAssembly binary")]
     InvalidComponent,
     #[error("config.schema.json is {0} bytes and exceeds the Host limit")]
@@ -242,6 +245,33 @@ pub enum PluginPackageError {
     ConfigSchema(String),
     #[error("management.schema.json is invalid: {0}")]
     ManagementSchema(String),
+}
+
+fn manifest_error(error: plugin_api::ManifestError) -> PluginPackageError {
+    match error {
+        plugin_api::ManifestError::IncompatibleProtocol { required, host } => {
+            PluginPackageError::IncompatibleProtocol { required, host }
+        }
+        plugin_api::ManifestError::FeatureRequiresProtocol110 => {
+            PluginPackageError::FeatureRequiresProtocol("1.10")
+        }
+        plugin_api::ManifestError::FeatureRequiresProtocol19 => {
+            PluginPackageError::FeatureRequiresProtocol("1.9")
+        }
+        plugin_api::ManifestError::FeatureRequiresProtocol18 => {
+            PluginPackageError::FeatureRequiresProtocol("1.8")
+        }
+        plugin_api::ManifestError::FeatureRequiresProtocol17 => {
+            PluginPackageError::FeatureRequiresProtocol("1.7")
+        }
+        plugin_api::ManifestError::FeatureRequiresProtocol15 => {
+            PluginPackageError::FeatureRequiresProtocol("1.5")
+        }
+        plugin_api::ManifestError::FeatureRequiresProtocol11 => {
+            PluginPackageError::FeatureRequiresProtocol("1.1")
+        }
+        other => PluginPackageError::Manifest(other.to_string()),
+    }
 }
 
 fn validate_management_schema(bytes: &[u8]) -> Result<ManagementDescriptor, PluginPackageError> {

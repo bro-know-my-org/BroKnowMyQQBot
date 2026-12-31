@@ -1,6 +1,7 @@
 //! Administrator-controlled WASM plugin installation declarations.
 
 pub(crate) mod bundled;
+pub(crate) mod compatibility;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -325,25 +326,49 @@ pub(crate) async fn load_plugins(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+enum PackageMismatch {
+    #[error("package hash mismatch")]
+    Hash,
+    #[error("package identity mismatch")]
+    Identity,
+}
+
+fn check_package_identity(
+    package: &ValidatedPluginPackage,
+    hash: &str,
+    plugin_id: &str,
+    version: &str,
+) -> Result<(), PackageMismatch> {
+    if package.package_sha256() != hash {
+        return Err(PackageMismatch::Hash);
+    }
+    if package.manifest().id.as_str() != plugin_id || package.manifest().version != version {
+        return Err(PackageMismatch::Identity);
+    }
+    Ok(())
+}
+
 fn validate_managed_package(
     installation: &plugin_host::PluginInstallation,
     package: &ValidatedPluginPackage,
 ) -> Result<(), PluginConfigError> {
-    if package.package_sha256() != installation.package_sha256 {
-        return Err(PluginConfigError::PackageHashChanged {
+    check_package_identity(
+        package,
+        &installation.package_sha256,
+        &installation.plugin_id,
+        &installation.version,
+    )
+    .map_err(|error| match error {
+        PackageMismatch::Hash => PluginConfigError::PackageHashChanged {
             path: PathBuf::from(&installation.package_path),
             expected: installation.package_sha256.clone(),
             actual: package.package_sha256().to_owned(),
-        });
-    }
-    if package.manifest().id.as_str() != installation.plugin_id
-        || package.manifest().version != installation.version
-    {
-        return Err(PluginConfigError::PackageIdentityChanged {
+        },
+        PackageMismatch::Identity => PluginConfigError::PackageIdentityChanged {
             instance_id: installation.instance_id.clone(),
-        });
-    }
-    Ok(())
+        },
+    })
 }
 
 async fn load_validated_package(
@@ -489,15 +514,9 @@ mod tests {
 
     impl TestDirectory {
         fn new() -> Self {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "bkm-plugin-installations-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).unwrap();
+            let path = std::env::temp_dir()
+                .join(format!("bkm-plugin-installations-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
@@ -1049,5 +1068,153 @@ mod tests {
                 .instance_manifest("dev.bkm.wasm-ping/managed")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn preflight_lists_all_affected_instances_without_initializing_the_database() {
+        use super::compatibility::check;
+        use std::io::Write as _;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let directory = TestDirectory::new();
+        let database = directory.0.join("plugins.db");
+        let declarations = directory.0.join("plugins.toml");
+        let path = directory.0.join("ping.bkm-plugin");
+        let package = base64::engine::general_purpose::STANDARD
+            .decode(
+                include_str!("../test-support/wasm-plugins/ping/component.bkm-plugin.b64").trim(),
+            )
+            .unwrap();
+        fs::write(&path, &package).unwrap();
+        fs::write(
+            &declarations,
+            r#"
+[[wasm]]
+package = "ping.bkm-plugin"
+instance_id = "ping/file"
+enabled = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(check(&database, Some(&declarations)), Vec::<String>::new());
+        assert!(!database.exists());
+
+        let mut managed = backup_declarations(Some(&declarations)).unwrap().remove(0);
+        managed.instance_id = "ping/managed".into();
+        managed.enabled = true;
+        PluginStore::open(&database)
+            .unwrap()
+            .upsert_installation(&managed)
+            .unwrap();
+        assert_eq!(check(&database, Some(&declarations)), Vec::<String>::new());
+
+        let save = |record: &plugin_host::PluginInstallation| {
+            PluginStore::open(&database)
+                .unwrap()
+                .upsert_installation(record)
+                .unwrap();
+        };
+        let mut altered = managed.clone();
+        altered.package_sha256 = "0".repeat(64);
+        save(&altered);
+        assert_eq!(
+            check(&database, Some(&declarations)),
+            [r#"managed "ping/managed" (enabled=true): package hash mismatch"#]
+        );
+        altered = managed.clone();
+        altered.version = "99.0.0".into();
+        save(&altered);
+        assert_eq!(
+            check(&database, Some(&declarations)),
+            [r#"managed "ping/managed" (enabled=true): package identity mismatch"#]
+        );
+        save(&managed);
+
+        let replace_manifest = |manifest: &str| {
+            let mut archive = ZipWriter::new(fs::File::create(&path).unwrap());
+            archive
+                .start_file("plugin.toml", SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(manifest.as_bytes()).unwrap();
+            archive
+                .start_file("component.wasm", SimpleFileOptions::default())
+                .unwrap();
+            archive
+                .write_all(
+                    ValidatedPluginPackage::from_bytes(&package)
+                        .unwrap()
+                        .component(),
+                )
+                .unwrap();
+            archive.finish().unwrap();
+        };
+        replace_manifest(
+            &include_str!("../test-data/bpp/manifest-qq-group-panel.toml")
+                .replace(">=1.10,<2", "^1.9"),
+        );
+        let issues = check(&database, None);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("exclude versions before BPP 1.10"));
+        replace_manifest(
+            &include_str!("../test-data/bpp/manifest-valid.toml")
+                .replace(">=1.0,<2.0", ">=1.0,<1.10"),
+        );
+        let before = fs::read(&database).unwrap();
+        let issues = check(&database, Some(&declarations));
+        assert_eq!(issues.len(), 2);
+        assert!(issues[0].contains("ping/file"));
+        assert!(issues[1].contains("ping/managed"));
+        assert!(issues.iter().all(|issue| issue.contains(">=1.0,<1.10")));
+        assert_eq!(fs::read(database).unwrap(), before);
+    }
+
+    #[test]
+    fn preflight_reads_legacy_uri_and_keeps_independent_source_errors() {
+        use super::compatibility::check;
+        let directory = TestDirectory::new();
+        let database = directory.0.join("legacy.db");
+        let declarations = directory.0.join("plugins.toml");
+        let uri = PathBuf::from(format!("file:{}?mode=%72wc#registry", database.display()));
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE plugin_installations (
+                instance_id TEXT PRIMARY KEY, plugin_id TEXT, name TEXT, description TEXT,
+                version TEXT, package_path TEXT, package_sha256 TEXT, enabled INTEGER
+            );",
+            )
+            .unwrap();
+        rusqlite::Connection::open(&database).unwrap().execute(
+            "INSERT INTO plugin_installations VALUES ('legacy/test','test','name','','1.0.0',?,'hash',0)",
+            [directory.0.join("missing.bkm-plugin").to_str().unwrap()],
+        ).unwrap();
+        let before = fs::read(&database).unwrap();
+        for invalid in [None, Some("[[invalid")] {
+            if let Some(contents) = invalid {
+                fs::write(&declarations, contents).unwrap();
+            }
+            let issues = check(&uri, Some(&declarations));
+            assert_eq!(issues.len(), 2);
+            assert!(issues[0].starts_with("declaration file:"));
+            assert_eq!(
+                issues[1],
+                r#"managed "legacy/test" (enabled=false): package missing"#
+            );
+        }
+        assert_eq!(fs::read(&database).unwrap(), before);
+        fs::write(
+            &declarations,
+            r#"
+[[wasm]]
+instance_id = "file/test"
+package = "missing.bkm-plugin"
+"#,
+        )
+        .unwrap();
+        fs::write(&database, "not SQLite").unwrap();
+        let issues = check(&database, Some(&declarations));
+        assert_eq!(issues.len(), 2);
+        assert!(issues[0].contains("file/test"));
+        assert!(issues[1].starts_with("managed registry:"));
     }
 }

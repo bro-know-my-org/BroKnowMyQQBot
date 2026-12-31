@@ -89,6 +89,10 @@ async fn run_plugin(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
         print_plugin_help();
         return Ok(());
     };
+    if command == "check-compatibility" {
+        require_argument_count(arguments, 1, "bkmqb plugin check-compatibility")?;
+        return check_compatibility();
+    }
     if command == "inspect" {
         require_argument_count(arguments, 2, "bkmqb plugin inspect <package>")?;
         let package = required_argument(arguments, 1, "package path")?;
@@ -170,6 +174,25 @@ async fn run_plugin(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
             );
         }
     }
+    Ok(())
+}
+
+fn check_compatibility() -> Result<(), Box<dyn std::error::Error>> {
+    let config = BotConfig::check()?;
+    let issues = plugins::compatibility::check(
+        &config.plugins.database,
+        config.plugins.installations.as_deref(),
+    );
+    for issue in &issues {
+        eprintln!("{}", terminal_safe(issue));
+    }
+    if !issues.is_empty() {
+        return Err(format!("WASM compatibility check found {} issue(s)", issues.len()).into());
+    }
+    println!(
+        "WASM package manifests match BPP {}",
+        plugin_api::BPP_VERSION
+    );
     Ok(())
 }
 
@@ -1115,6 +1138,7 @@ Usage:\n\
   bkmqb plugin install <package-or-marketplace-plugin> [--instance ID] [--accept-permissions | --grant CAP]... [--config-file FILE] [--config KEY=JSON]... [-y]\n\
   bkmqb plugin update <package-or-marketplace-plugin> [--instance ID] [--accept-permissions | --grant CAP]... [--config-file FILE] [--config KEY=JSON]... [-y]\n\
   bkmqb plugin list\n\
+  bkmqb plugin check-compatibility\n\
   bkmqb plugin info <instance-id>\n\
   bkmqb plugin config <instance-id> --config-file <JSON>\n\
   bkmqb plugin enable <instance-id>\n\

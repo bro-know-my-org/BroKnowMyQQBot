@@ -62,6 +62,7 @@ plugin-api = { path = "crates/plugin-api" }
 plugin-host = { path = "crates/plugin-host", features = ["wasm"] }
 qqbot-protocol = { path = "crates/qqbot-protocol" }
 reqwest = { workspace = true, features = ["stream"] }
+rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 secrecy.workspace = true
 semver.workspace = true
@@ -91,9 +92,6 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-rusqlite.workspace = true
 
 [workspace.package]
 version = "0.1.6"
