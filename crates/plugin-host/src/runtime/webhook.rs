@@ -179,6 +179,7 @@ impl StaticPluginHost {
             source_message_id: None,
             button_callback: false,
             webhook: true,
+            qq_bot_mentioned: false,
         };
         let store = self.store.clone();
         let instance = instance_id.to_owned();

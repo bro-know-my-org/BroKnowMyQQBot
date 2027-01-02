@@ -54,6 +54,7 @@ fn seed(store: &PluginStore) -> LogicalSnapshot {
         source_message_id: None,
         button_callback: false,
         webhook: false,
+        qq_bot_mentioned: false,
     };
     store
         .commit(
@@ -144,6 +145,7 @@ fn restore_is_atomic_and_never_replays_or_rewinds_execution_history() {
         source_message_id: None,
         button_callback: false,
         webhook: false,
+        qq_bot_mentioned: false,
     };
     assert!(
         store

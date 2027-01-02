@@ -54,7 +54,9 @@ impl HandlerGuest for WasmPing {
             return Ok(ignored());
         };
         assert_eq!(command.prefix, queries::command_prefix());
-        assert!(message.text.trim_start().starts_with(&command.prefix));
+        if event.event_id == "qq-at-command-test" {
+            assert_eq!(message.text, "<@123> 喵!echo body");
+        }
         match command.name.as_str() {
             "echo" => Ok(reply(&event.event_id, command.arguments)),
             "ping" => Ok(reply(&event.event_id, "pong".to_owned())),

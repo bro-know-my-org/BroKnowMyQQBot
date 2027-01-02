@@ -102,6 +102,9 @@ pub struct OutboxOrigin {
     pub button_callback: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub webhook: bool,
+    /// Keep QQ's AT dispatch distinction across retries without storing raw events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qq_bot_mentioned: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1894,6 +1897,7 @@ mod tests {
             source_message_id: Some("message-1".to_owned()),
             button_callback: false,
             webhook: false,
+            qq_bot_mentioned: false,
         }
     }
 

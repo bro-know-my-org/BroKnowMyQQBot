@@ -437,6 +437,7 @@ async fn scheduled_and_recovered_direct_sends_keep_source_event_and_action_ident
         source_message_id: None,
         button_callback: false,
         webhook: false,
+        qq_bot_mentioned: false,
     };
     for (invocation, origin) in [
         (

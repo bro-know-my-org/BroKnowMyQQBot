@@ -1126,6 +1126,7 @@ mod tests {
             source_message_id: None,
             button_callback: false,
             webhook: false,
+            qq_bot_mentioned: false,
         };
         let result = execute_context_command(
             ExecutionOrigin::Recovered(&origin),

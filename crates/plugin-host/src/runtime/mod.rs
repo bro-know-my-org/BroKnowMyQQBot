@@ -1053,7 +1053,13 @@ impl StaticPluginHost {
             let result = async {
                 let result = async {
                     let (output, declared_command, validated_images) = self
-                        .invoke_envelope(plugin, &envelope, caller_authority, button_deadline)
+                        .invoke_envelope(
+                            plugin,
+                            &envelope,
+                            caller_authority,
+                            button_deadline,
+                            outbox_origin.qq_bot_mentioned,
+                        )
                         .await?;
                     let observation =
                         observation::OutputObservation::new(&output, declared_command);
@@ -1397,6 +1403,7 @@ impl StaticPluginHost {
         envelope: &PluginEventEnvelope,
         caller_authority: &CallerAuthority,
         button_deadline: Option<tokio::time::Instant>,
+        qq_bot_mentioned: bool,
     ) -> Result<(HandlerOutput, bool, BTreeMap<String, media::ValidatedImage>), PluginHostError>
     {
         let plugin_deadline = tokio::time::Instant::now() + plugin.manifest.timeout();
@@ -1405,15 +1412,7 @@ impl StaticPluginHost {
         let state = self.store.snapshot(&plugin.instance_id)?;
         let config = plugin.config_snapshot()?;
         let command_prefix = self.command_prefix();
-        let command_context = (envelope.event_type == "message.created")
-            .then(|| {
-                envelope
-                    .payload
-                    .pointer("/data/text")
-                    .and_then(Value::as_str)
-            })
-            .flatten()
-            .and_then(|text| plugin_api::CommandContext::parse(&command_prefix, text));
+        let command_context = parse_message_command(envelope, &command_prefix, qq_bot_mentioned);
         let declared_command = command_context.as_ref().is_some_and(|context| {
             plugin.manifest.commands.iter().any(|declaration| {
                 declaration.name == context.name || declaration.aliases.contains(&context.name)
@@ -2238,6 +2237,11 @@ impl<'a> ExecutionOrigin<'a> {
                 source_message_id: context.source_message_id().map(str::to_owned),
                 button_callback: context.button_interaction().is_some(),
                 webhook: false,
+                qq_bot_mentioned: qq::is_bot_mention(
+                    context.platform(),
+                    context.raw_event(),
+                    context.reply_target(),
+                ),
             },
             Self::Scheduled { adapter_id } => OutboxOrigin {
                 source_event_id: source_event_id.to_owned(),
@@ -2247,6 +2251,7 @@ impl<'a> ExecutionOrigin<'a> {
                 source_message_id: None,
                 button_callback: false,
                 webhook: false,
+                qq_bot_mentioned: false,
             },
             Self::Recovered(origin) => OutboxOrigin {
                 source_event_id: source_event_id.to_owned(),
@@ -2254,6 +2259,23 @@ impl<'a> ExecutionOrigin<'a> {
             },
         }
     }
+}
+
+fn parse_message_command(
+    envelope: &PluginEventEnvelope,
+    prefix: &str,
+    qq_bot_mentioned: bool,
+) -> Option<plugin_api::CommandContext> {
+    if envelope.event_type != "message.created" {
+        return None;
+    }
+    let text = envelope.payload.pointer("/data/text")?.as_str()?;
+    let command_text = if qq_bot_mentioned {
+        qq::command_text(text)
+    } else {
+        text
+    };
+    plugin_api::CommandContext::parse(prefix, command_text)
 }
 
 fn interrupted_completion(pending: &PendingCommand) -> ActionCompleted {
@@ -3048,7 +3070,7 @@ mod tests {
         };
         let started = tokio::time::Instant::now();
         let result = host
-            .invoke_envelope(&plugin, &envelope, &CallerAuthority::default(), None)
+            .invoke_envelope(&plugin, &envelope, &CallerAuthority::default(), None, false)
             .await;
         assert!(matches!(result, Err(PluginHostError::Timeout { .. })));
         assert_eq!(started.elapsed(), Duration::from_millis(100));
@@ -3062,6 +3084,7 @@ mod tests {
                 &callback,
                 &CallerAuthority::default(),
                 Some(tokio::time::Instant::now() + Duration::from_millis(100)),
+                false,
             )
             .await
             .unwrap();
@@ -3077,7 +3100,7 @@ mod tests {
         plugin.manifest.runtime.timeout_ms = 1;
         plugin.plugin = Arc::new(SlowImage(plugin.manifest.clone(), true));
         let result = host
-            .invoke_envelope(&plugin, &envelope, &CallerAuthority::default(), None)
+            .invoke_envelope(&plugin, &envelope, &CallerAuthority::default(), None, false)
             .await;
         assert!(matches!(result, Err(PluginHostError::Timeout { .. })));
     }
@@ -3108,7 +3131,10 @@ mod tests {
                     .pointer("/data/text")
                     .and_then(Value::as_str)
                     .unwrap();
-                if event.event_type == "message.created" {
+                if raw.starts_with("<@!") {
+                    assert_eq!(raw, "<@!123> 喵!issue 第一行\n\n 第二行\n ");
+                    assert_eq!(command.as_ref().unwrap().name, "issue");
+                } else if event.event_type == "message.created" {
                     assert_eq!(command, plugin_api::CommandContext::parse(&prefix, raw));
                 } else {
                     assert!(command.is_none());
@@ -3137,6 +3163,7 @@ mod tests {
         .unwrap();
         let plugin = &host.plugins[0];
         for (event_type, text) in [
+            ("message.created", "<@!123> 喵!issue 第一行\n\n 第二行\n "),
             ("message.created", "喵!echo 第一行\n\n 第二行\n "),
             ("message.created", "/echo 第一行\n\n 第二行\n "),
             ("action.completed", "喵!echo 第一行\n\n 第二行\n "),
@@ -3155,9 +3182,15 @@ mod tests {
                 payload: json!({"type":"message", "data":{"text":text}}),
                 extensions: Vec::new(),
             };
-            host.invoke_envelope(plugin, &envelope, &CallerAuthority::default(), None)
-                .await
-                .unwrap();
+            host.invoke_envelope(
+                plugin,
+                &envelope,
+                &CallerAuthority::default(),
+                None,
+                text.starts_with("<@!"),
+            )
+            .await
+            .unwrap();
             assert_eq!(host.command_prefix(), "changed!");
             assert!(host.set_command_prefix(" ").is_err());
             assert_eq!(host.command_prefix(), "changed!");
@@ -3187,14 +3220,21 @@ mod tests {
         host.register_trusted(wasm.clone(), "wasm", BTreeMap::new())
             .await
             .unwrap();
-        for (text, matches) in [
-            ("/echo body", false),
-            ("喵!echo body", true),
-            ("!!echo body", false),
+        for (text, mentioned, matches) in [
+            ("/echo body", false, false),
+            ("喵!echo body", false, true),
+            ("!!echo body", false, false),
+            ("<@123> 喵!echo body", true, true),
+            ("<@123> 喵!echo body", false, false),
         ] {
             let envelope = PluginEventEnvelope {
                 protocol_version: BPP_VERSION.to_owned(),
-                event_id: "command-test".to_owned(),
+                event_id: if mentioned {
+                    "qq-at-command-test"
+                } else {
+                    "command-test"
+                }
+                .to_owned(),
                 delivery_id: "delivery".to_owned(),
                 invocation_id: "invocation".to_owned(),
                 occurred_at_ms: None,
@@ -3224,6 +3264,7 @@ mod tests {
                     &envelope,
                     &CallerAuthority::default(),
                     None,
+                    mentioned,
                 )
                 .await
                 .unwrap();
@@ -3269,6 +3310,7 @@ mod tests {
                     &envelope,
                     &CallerAuthority::default(),
                     None,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -3617,6 +3659,7 @@ mod tests {
             source_message_id: Some("message-1".to_owned()),
             button_callback: false,
             webhook: false,
+            qq_bot_mentioned: false,
         };
         store
             .begin_delivery(instance_id, &source_event, &origin, 1)
@@ -3844,6 +3887,7 @@ mod tests {
                 source_message_id: Some("source-message".to_owned()),
                 button_callback: false,
                 webhook: false,
+                qq_bot_mentioned: false,
             };
             store
                 .enqueue_delivery(instance_id, &envelope, &origin, 0)
@@ -4053,6 +4097,7 @@ mod tests {
             source_message_id: None,
             button_callback: false,
             webhook: false,
+            qq_bot_mentioned: false,
         }
     }
 }

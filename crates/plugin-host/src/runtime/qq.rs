@@ -18,6 +18,49 @@ use super::{
 
 const QQ_PLATFORM: &str = "qq.official";
 
+pub(super) fn is_bot_mention(platform: &str, raw: &Value, target: Option<&MessageTarget>) -> bool {
+    platform == QQ_PLATFORM
+        && matches!(
+            (raw.get("t").and_then(Value::as_str), target),
+            (
+                Some("GROUP_AT_MESSAGE_CREATE"),
+                Some(MessageTarget::Group { .. })
+            ) | (
+                Some("AT_MESSAGE_CREATE"),
+                Some(MessageTarget::Channel { .. })
+            )
+        )
+}
+
+fn after_numeric_mention(token: &str) -> Option<&str> {
+    let (mention, rest) = token.split_once('>')?;
+    let id = mention.strip_prefix('!').unwrap_or(mention);
+    ((1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(rest)
+}
+
+/// Only called for QQ AT dispatches. Leave message text and segments untouched.
+pub(super) fn command_text(text: &str) -> &str {
+    let Some(rest) = text
+        .trim_start()
+        .strip_prefix("<@")
+        .and_then(after_numeric_mention)
+    else {
+        return text;
+    };
+    // The dispatch identifies the bot as a recipient, but not its position
+    // among multiple mentions. Literal "<@" in arguments is not a mention.
+    if rest.starts_with(char::is_whitespace)
+        && !rest
+            .split("<@")
+            .skip(1)
+            .any(|token| after_numeric_mention(token).is_some())
+    {
+        rest
+    } else {
+        text
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ButtonPhase {
     Other,
@@ -353,5 +396,61 @@ const fn chat_scope(target: &QqChat) -> &'static str {
     match target {
         QqChat::Group { .. } => "group",
         QqChat::Private { .. } => "private",
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn only_official_at_events_in_the_matching_scope_allow_mentions() {
+        let group = MessageTarget::Group {
+            group_id: "g".into(),
+        };
+        let channel = MessageTarget::Channel {
+            channel_id: "c".into(),
+        };
+        let private = MessageTarget::Private {
+            user_id: "u".into(),
+        };
+        let at = json!({"t":"GROUP_AT_MESSAGE_CREATE"});
+        assert!(is_bot_mention(QQ_PLATFORM, &at, Some(&group)));
+        assert!(is_bot_mention(
+            QQ_PLATFORM,
+            &json!({"t":"AT_MESSAGE_CREATE"}),
+            Some(&channel)
+        ));
+        assert!(!is_bot_mention(
+            QQ_PLATFORM,
+            &json!({"t":"GROUP_MESSAGE_CREATE"}),
+            Some(&group)
+        ));
+        assert!(!is_bot_mention("onebot11", &at, Some(&group)));
+        assert!(!is_bot_mention(QQ_PLATFORM, &at, Some(&private)));
+        assert!(!is_bot_mention(QQ_PLATFORM, &at, Some(&channel)));
+    }
+
+    #[test]
+    fn only_an_unambiguous_leading_numeric_mention_is_skipped() {
+        for text in ["  <@!123> /issue", "<@123>\u{a0}/issue"] {
+            assert_eq!(command_text(text).trim_start(), "/issue");
+        }
+        assert_eq!(
+            command_text("<@123> /echo type <@ here"),
+            " /echo type <@ here"
+        );
+        assert_eq!(command_text("<@123> /echo <@name>"), " /echo <@name>");
+        for text in [
+            "/issue",
+            "<@!> /issue",
+            "<@!bot> /issue",
+            "<@!123>/issue",
+            "<@!123> <@456> /issue",
+            "<@123> /issue <@!456>",
+            "hello <@123> /issue",
+        ] {
+            assert_eq!(command_text(text), text);
+        }
     }
 }

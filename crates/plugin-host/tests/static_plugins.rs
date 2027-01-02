@@ -519,6 +519,21 @@ fn group_event(id: &str, group_id: &str, text: &str) -> EventEnvelope {
 
 #[tokio::test]
 async fn static_ping_plugin_runs_through_runtime_and_original_adapter() {
+    assert_ping_reply(message_event("/ping")).await;
+}
+
+fn qq_at_ping() -> EventEnvelope {
+    let mut event = message_event("<@!123> /ping");
+    event.raw = json!({"t":"GROUP_AT_MESSAGE_CREATE", "d":{"content":"<@!123> /ping"}});
+    event
+}
+
+#[tokio::test]
+async fn qq_at_command_reaches_plugin_without_raw_permission() {
+    assert_ping_reply(qq_at_ping()).await;
+}
+
+async fn assert_ping_reply(event: EventEnvelope) {
     let mut plugins = StaticPluginHost::new(PluginStore::in_memory().unwrap());
     plugins
         .register_trusted(
@@ -532,7 +547,7 @@ async fn static_ping_plugin_runs_through_runtime_and_original_adapter() {
     let (action_sender, mut actions) = mpsc::channel(1);
     let adapter = Arc::new(MockAdapter {
         id: AdapterId::new("mock"),
-        event: Mutex::new(Some(message_event("/ping"))),
+        event: Mutex::new(Some(event)),
         actions: action_sender,
         shutdown: shutdown_handle,
         outcome: ActionOutcome::Succeeded,
@@ -1232,7 +1247,7 @@ async fn dead_letter_recovery_replays_after_host_restart() {
     let (action_sender, _actions) = mpsc::channel(1);
     let adapter = Arc::new(MockAdapter {
         id: AdapterId::new("mock"),
-        event: Mutex::new(Some(message_event("/ping"))),
+        event: Mutex::new(Some(qq_at_ping())),
         actions: action_sender,
         shutdown: shutdown_handle,
         outcome: ActionOutcome::Succeeded,
