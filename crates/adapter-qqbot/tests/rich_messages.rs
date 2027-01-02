@@ -118,3 +118,51 @@ async fn forwards_markdown_image_verification_for_group_and_c2c() {
     server_task.abort();
     assert!(server_task.await.is_err_and(|error| error.is_cancelled()));
 }
+
+#[tokio::test]
+async fn forwards_keyboard_and_passive_reply_context_for_group_and_c2c() {
+    let (adapter, observations, server_task) = adapter().await;
+    let keyboard = json!({"content":{"rows":[{"buttons":[{
+        "id":"probe-callback",
+        "render_data":{"label":"确认测试","visited_label":"已点击","style":1},
+        "action":{
+            "type":1,
+            "permission":{"type":2},
+            "data":"bkm-md-probe:callback",
+            "modal":{"content":"确认执行测试？","confirm_label":"确认","cancel_label":"取消"}
+        }
+    }]}]}});
+    for target in [
+        json!({"scope":"group","group_id":"group-id"}),
+        json!({"scope":"private","user_id":"user-id"}),
+    ] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            adapter.execute(Action::Platform {
+                name: "qq.message.markdown".to_owned(),
+                payload: json!({
+                    "target":target,
+                    "body":{"content":"## 按钮测试"},
+                    "keyboard":keyboard,
+                    "reply_to":"incoming-message-id"
+                }),
+            }),
+        )
+        .await
+        .expect("keyboard action timed out")
+        .unwrap();
+    }
+    {
+        let requests = observations.0.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (_, body) in requests.iter() {
+            assert_eq!(body["msg_type"], 2);
+            assert_eq!(body["msg_id"], "incoming-message-id");
+            assert_eq!(body["markdown"]["content"], "## 按钮测试");
+            assert_eq!(body["keyboard"], keyboard);
+            assert!(body.get("content").is_none());
+        }
+    }
+    server_task.abort();
+    assert!(server_task.await.is_err_and(|error| error.is_cancelled()));
+}

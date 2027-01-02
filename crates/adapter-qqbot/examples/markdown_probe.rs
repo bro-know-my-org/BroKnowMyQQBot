@@ -572,3 +572,344 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bot_core::{AdapterId, EventId, Sender};
+    #[test]
+    fn pagination_buttons_route_to_adjacent_pages() {
+        let Event::Message(message) = message("").event else {
+            unreachable!()
+        };
+        let first = payload("pages", &message, IMAGE, "");
+        let middle = payload("page2", &message, IMAGE, "");
+        let last = payload("page3", &message, IMAGE, "");
+        let rows = |body: &Value| {
+            body["keyboard"]["content"]["rows"][0]["buttons"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(rows(&first).len(), 1);
+        assert_eq!(rows(&first)[0]["action"]["data"], "/md-test page2");
+        assert_eq!(rows(&middle)[0]["action"]["data"], "/md-test page1");
+        assert_eq!(rows(&middle)[1]["action"]["data"], "/md-test page3");
+        assert_eq!(rows(&last).len(), 1);
+        assert_eq!(rows(&last)[0]["action"]["data"], "/md-test page2");
+        assert_eq!(command("/md-test page3"), Some("page3"));
+        assert!(command("/md-test page4").is_none());
+    }
+    fn message(text: &str) -> EventEnvelope {
+        EventEnvelope {
+            id: EventId::new("event"),
+            adapter: AdapterId::new("test"),
+            delivery_id: Some(1),
+            timestamp: None,
+            raw: Value::Null,
+            event: Event::Message(CommonMessage {
+                message_id: "source".to_owned(),
+                target: MessageTarget::Private {
+                    user_id: "allowed".to_owned(),
+                },
+                sender: Sender {
+                    id: "allowed".to_owned(),
+                    display_name: None,
+                },
+                text: text.to_owned(),
+                segments: vec![],
+                reply_to: None,
+            }),
+        }
+    }
+    fn probe() -> Probe {
+        Probe {
+            allowed: Allowed::parse("allowed").unwrap(),
+            image: IMAGE.to_owned(),
+            session: "offline".to_owned(),
+            counter: 0,
+            seen: VecDeque::new(),
+            issued: VecDeque::new(),
+        }
+    }
+    fn interaction(data: &str, actor: &str) -> EventEnvelope {
+        let mut event = message("");
+        event.event = Event::Request(Value::Null);
+        event.raw = json!({"t":"INTERACTION_CREATE","d":{"id":"interaction","type":11,"scene":"c2c","timestamp":"2026-11-16T00:00:00Z","user_openid":actor,"data":{"type":11,"resolved":{"button_id":BUTTON,"button_data":data}}}});
+        event
+    }
+    #[test]
+    fn strict_commands_and_explicit_allowlist() {
+        for input in [
+            "/md-tests",
+            "hello /md-test",
+            "/md-test basic extra",
+            "/md-test unknown",
+            "/MD-test",
+        ] {
+            assert!(command(input).is_none());
+        }
+        assert_eq!(command(" /md-test basic \n"), Some("basic"));
+        for input in ["", " , ", "allowed,", "*,allowed"] {
+            assert!(Allowed::parse(input).is_err());
+        }
+        assert!(Allowed::parse("*").unwrap().contains("new-group-openid"));
+        assert!(!Allowed::parse("*").unwrap().contains(""));
+        let mut event = message("/md-test basic");
+        if let Event::Message(message) = &mut event.event {
+            message.sender.id = "stranger".to_owned();
+        }
+        assert!(probe().action(&event).is_none());
+        assert!(matches!(
+            probe().action(&message("/md-test")),
+            Some(Action::Reply(_))
+        ));
+        let mut event = message("<@!12345> /md-test basic");
+        assert!(probe().action(&event).is_none()); // Never strip mentions in C2C.
+        if let Event::Message(message) = &mut event.event {
+            message.target = MessageTarget::Group {
+                group_id: "group".to_owned(),
+            };
+            assert_eq!(message_command(message), Some("basic"));
+            for text in [
+                "<@!bot> /md-test basic",
+                "<@!123>/md-test basic",
+                "<@!123> <@!456> /md-test basic",
+            ] {
+                message.text = text.to_owned();
+                assert!(message_command(message).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn safe_error_codes_exclude_remote_text() {
+        for (text, expected) in [
+            (
+                "QQ OpenAPI returned HTTP 400 Bad Request; code=Some(40034025), message=Some(\"private\")",
+                (Some(400), Some(40034025)),
+            ),
+            (
+                "QQ OpenAPI returned HTTP 403 Forbidden; code=None, message=Some(\"code=Some(999)\")",
+                (Some(403), None),
+            ),
+            (
+                "QQ OpenAPI returned platform error 11253: private",
+                (None, Some(11253)),
+            ),
+            (
+                "private message QQ OpenAPI returned HTTP 400; code=Some(123)",
+                (None, None),
+            ),
+        ] {
+            assert_eq!(
+                error_codes(&AdapterError::Action(text.to_owned())),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn isolated_payloads_keep_source_context_and_button_types() {
+        let Event::Message(message) = message("").event else {
+            unreachable!()
+        };
+        for case in [
+            "basic",
+            "buttons",
+            "callback",
+            "styles",
+            "image",
+            "experimental",
+        ] {
+            let body = payload(case, &message, IMAGE, "bkm-md-probe:offline");
+            assert_eq!(body["reply_to"], "source");
+            assert_eq!(
+                body["target"],
+                json!({"scope":"private","user_id":"allowed"})
+            );
+            let rows = &body["keyboard"]["content"]["rows"];
+            match case {
+                "basic" => {
+                    assert!(body.get("keyboard").is_none());
+                    assert!(!body["body"]["content"].as_str().unwrap().contains("http"));
+                }
+                "buttons" => {
+                    assert_eq!(rows[0]["buttons"][0]["action"]["type"], 0);
+                    assert_eq!(
+                        rows[1]["buttons"][0]["action"],
+                        json!({"type":2,"permission":{"type":2},"data":"/md-test basic","enter":true})
+                    );
+                }
+                "callback" => assert_eq!(rows[0]["buttons"][0]["action"]["type"], 1),
+                "styles" => assert_eq!(
+                    rows.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["buttons"][0]["render_data"]["style"].as_u64().unwrap())
+                        .collect::<Vec<_>>(),
+                    [0, 1, 3, 4]
+                ),
+                "image" => {
+                    assert_eq!(body["body"]["force_verify_image_resource"], true);
+                    assert!(body["body"]["content"].as_str().unwrap().contains(IMAGE));
+                }
+                _ => assert!(body["body"]["content"].as_str().unwrap().contains("```")),
+            }
+        }
+    }
+    #[test]
+    fn callback_authentication_and_deduplication() {
+        let mut probe = probe();
+        probe.action(&message("/md-test callback")).unwrap();
+        let data = probe.issued[0].0.clone();
+        for mut event in [
+            interaction("foreign", "allowed"),
+            interaction(&data, "stranger"),
+        ] {
+            assert!(probe.action(&event).is_none());
+            event.raw["d"]["user_openid"] = json!("allowed");
+            event.raw["d"]["data"]["resolved"]["button_id"] = json!("foreign");
+            assert!(probe.action(&event).is_none());
+        }
+        let event = interaction(&data, "allowed");
+        let mut group = event.clone();
+        group.raw["d"]["scene"] = json!("group");
+        group.raw["d"]["group_openid"] = json!("test-group");
+        group.raw["d"]["group_member_openid"] = json!("allowed");
+        assert!(probe.action(&group).is_none()); // C2C-issued button cannot authorize a group.
+        probe.issued.push_back((
+            data.clone(),
+            MessageTarget::Group {
+                group_id: "test-group".to_owned(),
+            },
+        ));
+        group.raw["d"]["id"] = json!("group-interaction");
+        group.raw["d"]["group_member_openid"] = json!("stranger");
+        assert!(probe.action(&group).is_none()); // Never fall back to user_openid in group scenes.
+        group.raw["d"]["group_member_openid"] = json!("allowed");
+        assert!(probe.action(&group).is_some());
+        let Some(Action::Platform { name, payload }) = probe.action(&event) else {
+            panic!("expected ACK")
+        };
+        assert_eq!(name, "qq.interaction.respond");
+        assert_eq!(payload, json!({"interaction_id":"interaction","code":0}));
+        assert!(probe.action(&event).is_none());
+        assert!(probe.action(&message("/md-test callback")).is_none());
+        for index in 0..=LIMIT {
+            remember(&mut probe.seen, index.to_string());
+        }
+        assert_eq!(probe.seen.len(), LIMIT);
+    }
+
+    #[derive(Debug)]
+    struct RecordingAdapter {
+        id: AdapterId,
+        sent: std::sync::atomic::AtomicUsize,
+        committed: std::sync::atomic::AtomicUsize,
+        succeed: bool,
+        actions: std::sync::Mutex<Vec<Action>>,
+    }
+    #[async_trait::async_trait]
+    impl Adapter for RecordingAdapter {
+        fn id(&self) -> &AdapterId {
+            &self.id
+        }
+        fn platform(&self) -> &'static str {
+            "qq.official"
+        }
+        async fn run(
+            &self,
+            _: EventSender,
+            _: bot_core::ShutdownSignal,
+        ) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn execute(&self, action: Action) -> Result<bot_core::ActionResult, AdapterError> {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.actions.lock().unwrap().push(action);
+            if self.succeed {
+                return Ok(bot_core::ActionResult {
+                    message_id: None,
+                    raw: Value::Null,
+                });
+            }
+            Err(AdapterError::ActionUnknown(
+                "must never be logged".to_owned(),
+            ))
+        }
+        async fn event_handled(&self, _: &EventEnvelope) -> Result<(), AdapterError> {
+            self.committed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn duplicate_ack_is_not_sent_but_every_delivery_is_committed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let adapter = RecordingAdapter {
+            id: AdapterId::new("test"),
+            sent: AtomicUsize::new(0),
+            committed: AtomicUsize::new(0),
+            succeed: false,
+            actions: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut probe = probe();
+        probe.action(&message("/md-test callback")).unwrap();
+        let event = interaction(&probe.issued[0].0, "allowed");
+        probe.handle(&adapter, &event).await.unwrap();
+        probe.handle(&adapter, &event).await.unwrap();
+        probe.handle(&adapter, &message("unrelated")).await.unwrap();
+        assert_eq!(adapter.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(adapter.committed.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn callback_pagination_acknowledges_before_sending_once_without_a_command() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for succeed in [false, true] {
+            let adapter = RecordingAdapter {
+                id: AdapterId::new("test"),
+                sent: AtomicUsize::new(0),
+                committed: AtomicUsize::new(0),
+                succeed,
+                actions: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut probe = probe();
+            let Some(Action::Platform { payload, .. }) =
+                probe.action(&message("/md-test callback-pages"))
+            else {
+                panic!("missing initial page")
+            };
+            let button = &payload["keyboard"]["content"]["rows"][0]["buttons"][0];
+            assert_eq!(button["action"]["type"], 1);
+            assert!(button["action"].get("enter").is_none());
+            let data = button["action"]["data"].as_str().unwrap();
+            let event = interaction(data, "allowed");
+            probe.handle(&adapter, &event).await.unwrap();
+            probe.handle(&adapter, &event).await.unwrap();
+            let actions = adapter.actions.lock().unwrap();
+            assert_eq!(actions.len(), if succeed { 2 } else { 1 });
+            assert!(
+                matches!(&actions[0], Action::Platform { name, .. } if name == "qq.interaction.respond")
+            );
+            if succeed {
+                let Action::Platform { name, payload } = &actions[1] else {
+                    panic!("missing next page")
+                };
+                assert_eq!(name, "qq.message.markdown");
+                assert!(
+                    payload["body"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("第 2/3 页")
+                );
+                assert!(payload.get("reply_to").is_none());
+                assert_eq!(
+                    payload["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["type"],
+                    1
+                );
+            }
+            assert_eq!(adapter.committed.load(Ordering::Relaxed), 2);
+        }
+    }
+}
