@@ -19,46 +19,70 @@ use super::{
 const QQ_PLATFORM: &str = "qq.official";
 
 pub(super) fn is_bot_mention(platform: &str, raw: &Value, target: Option<&MessageTarget>) -> bool {
-    platform == QQ_PLATFORM
-        && matches!(
-            (raw.get("t").and_then(Value::as_str), target),
-            (
-                Some("GROUP_AT_MESSAGE_CREATE"),
-                Some(MessageTarget::Group { .. })
-            ) | (
-                Some("AT_MESSAGE_CREATE"),
-                Some(MessageTarget::Channel { .. })
-            )
-        )
+    if platform != QQ_PLATFORM {
+        return false;
+    }
+    let dedicated = match (raw.get("t").and_then(Value::as_str), target) {
+        (Some("GROUP_AT_MESSAGE_CREATE"), Some(MessageTarget::Group { .. }))
+        | (Some("AT_MESSAGE_CREATE"), Some(MessageTarget::Channel { .. })) => true,
+        (Some("GROUP_MESSAGE_CREATE"), Some(MessageTarget::Group { .. }))
+        | (Some("MESSAGE_CREATE"), Some(MessageTarget::Channel { .. })) => false,
+        _ => return false,
+    };
+    let Some((id, _)) = raw
+        .pointer("/d/content")
+        .and_then(Value::as_str)
+        .and_then(leading_mention)
+    else {
+        return false;
+    };
+    // QQ also delivers mentions as ordinary group messages. A bot flag alone
+    // could refer to another bot, so bind is_you to the actual leading ID.
+    if let Some(mentions) = raw.pointer("/d/mentions").and_then(Value::as_array) {
+        if mentions.iter().any(|item| item.get("is_you").is_some()) {
+            return mentions.iter().any(|item| {
+                item["is_you"] == true && (item["id"] == id || item["member_openid"] == id)
+            });
+        }
+    }
+    dedicated && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn after_numeric_mention(token: &str) -> Option<&str> {
+fn mention_parts(token: &str) -> Option<(&str, &str)> {
     let (mention, rest) = token.split_once('>')?;
     let id = mention.strip_prefix('!').unwrap_or(mention);
-    ((1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(rest)
+    let numeric = (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    let openid = id.len() == 32 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    (numeric || openid).then_some((id, rest))
 }
 
-/// Only called for QQ AT dispatches. Leave message text and segments untouched.
-pub(super) fn command_text(text: &str) -> &str {
-    let Some(rest) = text
-        .trim_start()
-        .strip_prefix("<@")
-        .and_then(after_numeric_mention)
-    else {
-        return text;
-    };
-    // The dispatch identifies the bot as a recipient, but not its position
-    // among multiple mentions. Literal "<@" in arguments is not a mention.
-    if rest.starts_with(char::is_whitespace)
+fn leading_mention(text: &str) -> Option<(&str, &str)> {
+    let (id, rest) = mention_parts(text.trim_start().strip_prefix("<@")?)?;
+    (rest.starts_with(char::is_whitespace)
         && !rest
             .split("<@")
             .skip(1)
-            .any(|token| after_numeric_mention(token).is_some())
-    {
-        rest
-    } else {
-        text
-    }
+            .any(|token| mention_parts(token).is_some()))
+    .then_some((id, rest))
+}
+
+pub(super) fn allows_command_mention(
+    origin: &super::OutboxOrigin,
+    event: &PluginEventEnvelope,
+) -> bool {
+    origin.qq_command_mention
+        || (origin.qq_bot_mentioned
+            && event
+                .payload
+                .pointer("/data/text")
+                .and_then(Value::as_str)
+                .and_then(leading_mention)
+                .is_some_and(|(id, _)| id.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Called only after the delivery origin has confirmed a bot mention.
+pub(super) fn command_text(text: &str) -> &str {
+    leading_mention(text).map_or(text, |(_, rest)| rest)
 }
 
 #[derive(Clone, Copy)]
@@ -414,16 +438,16 @@ mod mention_tests {
         let private = MessageTarget::Private {
             user_id: "u".into(),
         };
-        let at = json!({"t":"GROUP_AT_MESSAGE_CREATE"});
+        let at = json!({"t":"GROUP_AT_MESSAGE_CREATE","d":{"content":"<@123> /issue"}});
         assert!(is_bot_mention(QQ_PLATFORM, &at, Some(&group)));
         assert!(is_bot_mention(
             QQ_PLATFORM,
-            &json!({"t":"AT_MESSAGE_CREATE"}),
+            &json!({"t":"AT_MESSAGE_CREATE","d":{"content":"<@123> /issue"}}),
             Some(&channel)
         ));
         assert!(!is_bot_mention(
             QQ_PLATFORM,
-            &json!({"t":"GROUP_MESSAGE_CREATE"}),
+            &json!({"t":"GROUP_MESSAGE_CREATE","d":{"content":"<@123> /issue"}}),
             Some(&group)
         ));
         assert!(!is_bot_mention("onebot11", &at, Some(&group)));
@@ -432,7 +456,31 @@ mod mention_tests {
     }
 
     #[test]
-    fn only_an_unambiguous_leading_numeric_mention_is_skipped() {
+    fn group_openid_must_match_the_self_mention() {
+        let group = MessageTarget::Group {
+            group_id: "g".into(),
+        };
+        let id = "0123456789ABCDEF0123456789ABCDEF";
+        let text = format!("<@{id}> /issue");
+        let mut raw = json!({"t":"GROUP_MESSAGE_CREATE","d":{"content":text}});
+        for (mention, expected) in [
+            (json!({"id":id,"is_you":true}), true),
+            (json!({"member_openid":id,"is_you":true}), true),
+            (json!({"id":id,"bot":true}), false),
+            (json!({"id":id,"bot":true,"is_you":false}), false),
+            (json!({"id":"someone-else","is_you":true}), false),
+        ] {
+            raw["d"]["mentions"] = json!([mention]);
+            assert_eq!(is_bot_mention(QQ_PLATFORM, &raw, Some(&group)), expected);
+        }
+        assert_eq!(command_text(&text), " /issue");
+        raw["t"] = json!("GROUP_AT_MESSAGE_CREATE");
+        raw["d"] = json!({"content":"<@123> /issue","mentions":[{"id":"123","is_you":false}]});
+        assert!(!is_bot_mention(QQ_PLATFORM, &raw, Some(&group)));
+    }
+
+    #[test]
+    fn only_an_unambiguous_leading_mention_is_skipped() {
         for text in ["  <@!123> /issue", "<@123>\u{a0}/issue"] {
             assert_eq!(command_text(text).trim_start(), "/issue");
         }

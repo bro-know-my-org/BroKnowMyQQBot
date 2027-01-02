@@ -523,14 +523,21 @@ async fn static_ping_plugin_runs_through_runtime_and_original_adapter() {
 }
 
 fn qq_at_ping() -> EventEnvelope {
-    let mut event = message_event("<@!123> /ping");
-    event.raw = json!({"t":"GROUP_AT_MESSAGE_CREATE", "d":{"content":"<@!123> /ping"}});
+    let id = "0123456789ABCDEF0123456789ABCDEF";
+    let content = format!("<@{id}> /ping");
+    let mut event = message_event(&content);
+    event.raw = json!({"t":"GROUP_MESSAGE_CREATE", "d":{
+        "content":content, "mentions":[{"id":id,"member_openid":id,"bot":true,"is_you":true}]
+    }});
     event
 }
 
 #[tokio::test]
 async fn qq_at_command_reaches_plugin_without_raw_permission() {
     assert_ping_reply(qq_at_ping()).await;
+    let mut legacy = message_event("<@!123> /ping");
+    legacy.raw = json!({"t":"GROUP_AT_MESSAGE_CREATE", "d":{"content":"<@!123> /ping"}});
+    assert_ping_reply(legacy).await;
 }
 
 async fn assert_ping_reply(event: EventEnvelope) {

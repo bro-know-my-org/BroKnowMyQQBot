@@ -91,6 +91,10 @@ impl StoreError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Keep the v0.1.8 AT flag readable and new mention decisions invisible to older hosts"
+)]
 pub struct OutboxOrigin {
     pub source_event_id: String,
     pub adapter_id: String,
@@ -102,9 +106,12 @@ pub struct OutboxOrigin {
     pub button_callback: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub webhook: bool,
-    /// Keep QQ's AT dispatch distinction across retries without storing raw events.
+    /// Legacy v0.1.8 AT dispatch flag. Only permits numeric mentions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub qq_bot_mentioned: bool,
+    /// Preserve the host's leading mention decision without retaining the raw event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qq_command_mention: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1898,6 +1905,7 @@ mod tests {
             button_callback: false,
             webhook: false,
             qq_bot_mentioned: false,
+            qq_command_mention: false,
         }
     }
 

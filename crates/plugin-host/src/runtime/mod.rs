@@ -1058,7 +1058,7 @@ impl StaticPluginHost {
                             &envelope,
                             caller_authority,
                             button_deadline,
-                            outbox_origin.qq_bot_mentioned,
+                            qq::allows_command_mention(&outbox_origin, &envelope),
                         )
                         .await?;
                     let observation =
@@ -2237,7 +2237,8 @@ impl<'a> ExecutionOrigin<'a> {
                 source_message_id: context.source_message_id().map(str::to_owned),
                 button_callback: context.button_interaction().is_some(),
                 webhook: false,
-                qq_bot_mentioned: qq::is_bot_mention(
+                qq_bot_mentioned: false,
+                qq_command_mention: qq::is_bot_mention(
                     context.platform(),
                     context.raw_event(),
                     context.reply_target(),
@@ -2252,6 +2253,7 @@ impl<'a> ExecutionOrigin<'a> {
                 button_callback: false,
                 webhook: false,
                 qq_bot_mentioned: false,
+                qq_command_mention: false,
             },
             Self::Recovered(origin) => OutboxOrigin {
                 source_event_id: source_event_id.to_owned(),
@@ -3660,6 +3662,7 @@ mod tests {
             button_callback: false,
             webhook: false,
             qq_bot_mentioned: false,
+            qq_command_mention: false,
         };
         store
             .begin_delivery(instance_id, &source_event, &origin, 1)
@@ -3854,10 +3857,17 @@ mod tests {
 
     #[tokio::test]
     async fn recovered_administration_requires_original_platform_binding() {
-        for (platform, should_grant) in [
-            (Some("onebot11"), false),
-            (None, false),
-            (Some("qq.official"), true),
+        for (platform, mention, should_grant) in [
+            (Some("onebot11"), "", false),
+            (None, "", false),
+            (Some("qq.official"), "", true),
+            // v0.1.8 persisted only the AT event type, never an OpenID check.
+            (Some("qq.official"), "<@123> ", true),
+            (
+                Some("qq.official"),
+                "<@0123456789ABCDEF0123456789ABCDEF> ",
+                false,
+            ),
         ] {
             let store = PluginStore::in_memory().unwrap();
             let instance_id = "dev.bkm.admin/recovery";
@@ -3872,7 +3882,7 @@ mod tests {
                 event_type: "message.created".to_owned(),
                 trace_id: None,
                 payload: json!({"data": {
-                    "text":"/admin grant delegated-id",
+                    "text":format!("{mention}/admin grant delegated-id"),
                     "sender":{"id":"owner-id"}
                 }}),
                 extensions: Vec::new(),
@@ -3887,7 +3897,8 @@ mod tests {
                 source_message_id: Some("source-message".to_owned()),
                 button_callback: false,
                 webhook: false,
-                qq_bot_mentioned: false,
+                qq_bot_mentioned: !mention.is_empty(),
+                qq_command_mention: false,
             };
             store
                 .enqueue_delivery(instance_id, &envelope, &origin, 0)
@@ -3911,7 +3922,7 @@ mod tests {
                     .unwrap()
                     .is_some(),
                 should_grant,
-                "recovery used the current adapter platform instead of {platform:?}"
+                "unexpected recovery result for {platform:?}, mention {mention:?}"
             );
         }
     }
@@ -4098,6 +4109,7 @@ mod tests {
             button_callback: false,
             webhook: false,
             qq_bot_mentioned: false,
+            qq_command_mention: false,
         }
     }
 }

@@ -180,6 +180,7 @@ impl StaticPluginHost {
             button_callback: false,
             webhook: true,
             qq_bot_mentioned: false,
+            qq_command_mention: false,
         };
         let store = self.store.clone();
         let instance = instance_id.to_owned();
