@@ -8,7 +8,7 @@
 use std::fmt;
 
 use chrono::{DateTime, FixedOffset};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::Error as _};
 use url::Url;
 
 /// QQ conversation scope in which a command panel is available.
@@ -394,6 +394,7 @@ pub struct PanelRecord {
     /// Targeting mode of the panel.
     pub target_type: PanelTargetType,
     /// Panel content, including any content-specific version.
+    #[serde(deserialize_with = "deserialize_response_panel")]
     pub panel: Panel,
     /// Creation timestamp when supplied by QQ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,7 +407,7 @@ pub struct PanelRecord {
 }
 
 /// Paginated command-panel list response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PanelPage {
     /// Panel records in this page.
     pub records: Vec<PanelRecord>,
@@ -414,6 +415,46 @@ pub struct PanelPage {
     pub next_cursor: String,
     /// Whether this is the final page.
     pub is_end: bool,
+}
+
+impl<'de> Deserialize<'de> for PanelPage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Handle omitted fields separately from null values, which are invalid.
+        fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        struct Page {
+            #[serde(default, deserialize_with = "present")]
+            records: Option<Vec<PanelRecord>>,
+            #[serde(default, deserialize_with = "present")]
+            next_cursor: Option<String>,
+            is_end: bool,
+        }
+
+        let page = Page::deserialize(deserializer)?;
+        let (records, next_cursor) = if page.is_end {
+            (
+                page.records.unwrap_or_default(),
+                page.next_cursor.unwrap_or_default(),
+            )
+        } else {
+            (
+                page.records
+                    .ok_or_else(|| D::Error::missing_field("records"))?,
+                page.next_cursor
+                    .ok_or_else(|| D::Error::missing_field("next_cursor"))?,
+            )
+        };
+        Ok(Self {
+            records,
+            next_cursor,
+            is_end: page.is_end,
+        })
+    }
 }
 
 /// Command-panel detail response including resolved target `OpenID` values.
@@ -428,6 +469,43 @@ pub struct PanelDetail {
     /// Group targets; defaults to an empty collection when omitted by QQ.
     #[serde(default)]
     pub group_openids: Vec<String>,
+}
+
+fn deserialize_response_panel<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Panel, D::Error> {
+    // QQ omits false in responses. Decoding a create or update request still
+    // requires the caller to specify the item's permissions explicitly.
+    #[derive(Deserialize)]
+    #[serde(remote = "PanelItem")]
+    struct ResponseItem {
+        name: String,
+        desc: String,
+        #[serde(rename = "type")]
+        item_type: PanelItemType,
+        #[serde(default)]
+        only_admin: bool,
+        link: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct Item(#[serde(with = "ResponseItem")] PanelItem);
+
+    #[derive(Deserialize)]
+    struct ResponsePanel {
+        items: Option<Vec<Item>>,
+        remark: Option<String>,
+        version: Option<u64>,
+    }
+
+    let panel = ResponsePanel::deserialize(deserializer)?;
+    Ok(Panel {
+        items: panel
+            .items
+            .map(|items| items.into_iter().map(|item| item.0).collect()),
+        remark: panel.remark,
+        version: panel.version,
+    })
 }
 
 fn validate_create_targets(request: &CreatePanelRequest) -> Result<(), PanelValidationError> {

@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use serde::{Deserialize, de::Error};
 
 use super::{ApiError, OpenApiClient, validate_path_id};
-use crate::panel::{PanelDetail, PanelListRequest, PanelRecord, PanelScope, PanelTargetType};
+use crate::panel::{
+    PanelDetail, PanelListRequest, PanelPage, PanelRecord, PanelScope, PanelTargetType,
+};
 
 const MAX_PANELS: usize = 20;
 const DETAIL_TARGET_LIMIT: usize = 1000;
@@ -19,6 +21,26 @@ pub(super) fn validate_panel_id(id: &str) -> Result<(), ApiError> {
 
 pub(super) fn inconsistent(reason: &'static str) -> ApiError {
     ApiError::Decode(serde_json::Error::custom(reason))
+}
+
+pub(super) fn with_scope(error: ApiError, operation: &'static str, scope: PanelScope) -> ApiError {
+    match error {
+        ApiError::Decode(source) => ApiError::PanelDecode {
+            operation,
+            scope,
+            source,
+        },
+        other => other,
+    }
+}
+
+pub(super) fn validate_page(page: PanelPage) -> Result<PanelPage, ApiError> {
+    if page.is_end != page.next_cursor.is_empty()
+        || (!page.is_end && (page.records.is_empty() || !valid_token(&page.next_cursor)))
+    {
+        return Err(inconsistent("invalid QQ panel pagination"));
+    }
+    Ok(page)
 }
 
 // The general-purpose PanelDetail defaults absent arrays to empty. Inventory
@@ -58,8 +80,13 @@ impl InventoryDetail {
         }
         let groups = match (listed.scope, targeted, self.group_openids) {
             (PanelScope::Group, true, Some(ids)) if ids.len() < DETAIL_TARGET_LIMIT => ids,
-            (PanelScope::Group, true, _) => {
+            (PanelScope::Group, true, Some(_)) => {
                 return Err(inconsistent("incomplete QQ panel group list"));
+            }
+            (PanelScope::Group, true, None) => {
+                return Err(ApiError::Decode(serde_json::Error::missing_field(
+                    "group_openids",
+                )));
             }
             (_, _, Some(ids)) if !ids.is_empty() => {
                 return Err(inconsistent("unexpected QQ panel groups"));
@@ -93,8 +120,10 @@ impl OpenApiClient {
     pub async fn checked_panel(&self, listed: &PanelRecord) -> Result<PanelDetail, ApiError> {
         validate_panel_id(&listed.panel_id)?;
         let url = self.endpoint(&["v2", "panels", &listed.panel_id])?;
-        let detail: InventoryDetail = self.get_inventory_json(url).await?;
-        detail.checked(listed)
+        self.get_inventory_json::<InventoryDetail>(url)
+            .await
+            .and_then(|detail| detail.checked(listed))
+            .map_err(|error| with_scope(error, "detail", listed.scope))
     }
 
     /// Lists all four scopes and checks every detail against its list record.
@@ -117,13 +146,12 @@ impl OpenApiClient {
             let mut cursors = HashSet::new();
             loop {
                 let page = self.panels(&request).await?;
-                if page.is_end != page.next_cursor.is_empty()
-                    || (!page.is_end
-                        && (page.records.is_empty()
-                            || !valid_token(&page.next_cursor)
-                            || !cursors.insert(page.next_cursor.clone())))
-                {
-                    return Err(inconsistent("invalid QQ panel pagination"));
+                if !page.is_end && !cursors.insert(page.next_cursor.clone()) {
+                    return Err(with_scope(
+                        inconsistent("invalid QQ panel pagination"),
+                        "list",
+                        scope,
+                    ));
                 }
                 for record in page.records {
                     if records.len() >= MAX_PANELS
@@ -131,7 +159,11 @@ impl OpenApiClient {
                         || validate_panel_id(&record.panel_id).is_err()
                         || !ids.insert(record.panel_id.clone())
                     {
-                        return Err(inconsistent("invalid or duplicate QQ panel record"));
+                        return Err(with_scope(
+                            inconsistent("invalid or duplicate QQ panel record"),
+                            "list",
+                            scope,
+                        ));
                     }
                     records.push(record);
                 }

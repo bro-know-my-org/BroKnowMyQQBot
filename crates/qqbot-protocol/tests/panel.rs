@@ -1002,6 +1002,56 @@ async fn inventory_rejects_pending_and_partial_pages() {
 }
 
 #[tokio::test]
+async fn inventory_decode_errors_identify_the_operation_and_scope() {
+    let listed = record("group", "target");
+    let mut detail = listed.clone();
+    detail.as_object_mut().unwrap().remove("version");
+    for (pages, detail, operation, missing_field) in [
+        (vec![json!({"records":[]})], Value::Null, "list", "is_end"),
+        (
+            vec![json!({"next_cursor":"next", "is_end":false})],
+            Value::Null,
+            "list",
+            "records",
+        ),
+        (
+            vec![json!({"records":[listed], "is_end":false})],
+            Value::Null,
+            "list",
+            "next_cursor",
+        ),
+        (
+            vec![page(vec![listed.clone()], "")],
+            detail,
+            "detail",
+            "version",
+        ),
+        (
+            vec![page(vec![listed.clone()], "")],
+            listed,
+            "detail",
+            "group_openids",
+        ),
+    ] {
+        assert!(matches!(
+            inventory(pages, detail).await,
+            Err(ApiError::PanelDecode { operation: actual, scope: PanelScope::Group, source })
+                if actual == operation && source.to_string().starts_with(&format!("missing field `{missing_field}`"))
+        ));
+    }
+}
+
+#[test]
+fn final_pages_reject_null_records_and_cursors() {
+    for page in [
+        json!({"records":null, "is_end":true}),
+        json!({"next_cursor":null, "is_end":true}),
+    ] {
+        assert!(serde_json::from_value::<qqbot_protocol::PanelPage>(page).is_err());
+    }
+}
+
+#[tokio::test]
 async fn inventory_checks_all_scopes_and_group_completeness() {
     let listed = record("group", "target");
     let pages = vec![page(vec![listed.clone()], "")];
@@ -1011,7 +1061,11 @@ async fn inventory_checks_all_scopes_and_group_completeness() {
         detail["group_openids"] = json!((0..count).map(|n| n.to_string()).collect::<Vec<_>>());
         let result = inventory(pages.clone(), detail).await;
         if count == 1000 {
-            assert!(matches!(result, Err(ApiError::Decode(_))));
+            assert!(matches!(
+                result,
+                Err(ApiError::PanelDecode { operation: "detail", scope: PanelScope::Group, source })
+                    if source.to_string().contains("incomplete QQ panel group list")
+            ));
         } else {
             let details = result.unwrap();
             assert_eq!(details.len(), 4);
@@ -1035,7 +1089,11 @@ async fn inventory_checks_all_scopes_and_group_completeness() {
             .extend(patch.as_object().unwrap().clone());
         assert!(matches!(
             inventory(pages.clone(), detail).await,
-            Err(ApiError::Decode(_))
+            Err(ApiError::PanelDecode {
+                operation: "detail",
+                scope: PanelScope::Group,
+                ..
+            })
         ));
     }
 }
@@ -1056,8 +1114,9 @@ async fn inventory_rejects_bad_cursors_and_conflicting_records() {
     ] {
         assert!(matches!(
             inventory(pages, Value::Null).await,
-            Err(ApiError::Decode(error)) if error.to_string().contains("QQ panel pagination")
-                || error.to_string().contains("QQ panel record")
+            Err(ApiError::PanelDecode { operation: "list", scope: PanelScope::Group, source })
+                if source.to_string().contains("QQ panel pagination")
+                    || source.to_string().contains("QQ panel record")
         ));
     }
 }
@@ -1074,8 +1133,10 @@ async fn inventory_forwards_opaque_cursors_within_one_scope() {
                         query.get("cursor").map(String::as_str),
                     ) {
                         ("group", None) => page(vec![record("group", "first")], "+/=&"),
-                        ("group", Some("+/=&")) => page(vec![record("group", "last")], ""),
-                        (_, None) => page(vec![], ""),
+                        ("group", Some("+/=&")) => {
+                            json!({"records":[record("group", "last")], "is_end":true})
+                        }
+                        (_, None) => json!({"is_end":true}),
                         _ => panic!("unexpected cursor"),
                     },
                 )
@@ -1096,6 +1157,29 @@ async fn inventory_forwards_opaque_cursors_within_one_scope() {
     assert_eq!(details[1].group_openids, ["last"]);
     task.abort();
     assert!(task.await.is_err_and(|error| error.is_cancelled()));
+}
+
+#[test]
+fn panel_permissions_default_only_in_responses() {
+    let response_items = json!([
+        {"name":"report", "desc":"Report a problem", "type":"command"},
+        {"name":"triage", "desc":"Review reports", "type":"command", "only_admin":true}
+    ]);
+    let mut listed = record("group", "target");
+    listed["panel"]["items"] = response_items.clone();
+    let record: qqbot_protocol::PanelRecord = serde_json::from_value(listed).unwrap();
+    let items = record.panel.items.unwrap();
+    assert!(!items[0].only_admin);
+    assert!(items[1].only_admin);
+    assert_eq!(
+        serde_json::to_value(&items[0]).unwrap()["only_admin"],
+        false
+    );
+
+    assert!(
+        serde_json::from_value::<UpdatePanelRequest>(json!({"panel":{"items":response_items}}))
+            .is_err()
+    );
 }
 
 #[tokio::test]

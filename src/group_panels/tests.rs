@@ -132,9 +132,20 @@ fn limits_and_identity() {
 #[derive(Default)]
 struct Mock {
     records: BTreeMap<String, Value>,
+    listed_scopes: BTreeSet<String>,
     writes: Vec<String>,
     fault: Option<&'static str>,
     notify: Option<watch::Sender<u64>>,
+}
+
+fn panel_readback(record: &Value) -> Value {
+    let mut response = record.clone();
+    for item in response["panel"]["items"].as_array_mut().unwrap() {
+        if item["only_admin"] == json!(false) {
+            item.as_object_mut().unwrap().remove("only_admin");
+        }
+    }
+    response
 }
 
 async fn endpoint(
@@ -155,19 +166,28 @@ async fn endpoint(
     }
     if method == Method::GET {
         if !id.is_empty() {
-            let detail = mock.records[id].clone();
+            let detail = panel_readback(&mock.records[id]);
             if mock.fault == Some("manual_edit") {
                 mock.fault = None;
                 mock.records.get_mut(id).unwrap()["group_openids"] = json!(["manual"]);
             }
             return ok(detail);
         }
+        let (_, scope) = url::form_urlencoded::parse(uri.query().unwrap().as_bytes())
+            .find(|(key, _)| key == "scope")
+            .unwrap();
         let records: Vec<_> = mock
             .records
             .values()
-            .filter(|_| uri.query().unwrap().contains("scope=group"))
+            .filter(|record| record["scope"].as_str() == Some(scope.as_ref()))
+            .map(panel_readback)
             .collect();
-        return ok(json!({"records":records,"is_end":true,"next_cursor":""}));
+        mock.listed_scopes.insert(scope.into_owned());
+        return if records.is_empty() {
+            ok(json!({"is_end":true}))
+        } else {
+            ok(json!({"records":records,"is_end":true}))
+        };
     }
     let mut value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let op = value["op"].as_str().unwrap_or(method.as_str());
@@ -193,6 +213,9 @@ async fn endpoint(
         }
         if fault != Some("unknown") {
             mock.records.insert(id.clone(), value);
+        }
+        if fault == Some("missing_created_id") {
+            return ok(json!({}));
         }
         if fault.is_some() {
             return (
@@ -252,6 +275,109 @@ async fn setup() -> (
         tx,
         rx,
     )
+}
+
+#[test]
+fn reports_decode_context_without_response_values() {
+    use qqbot_protocol::{
+        ApiError,
+        panel::{PanelPage, PanelScope},
+    };
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let buffer = crate::logging::live::LogBuffer::default();
+    let missing = serde_json::from_str::<PanelPage>("{}").unwrap_err();
+    let invalid = serde_json::from_str::<PanelPage>(r#"{"is_end":"private-payload"}"#).unwrap_err();
+    assert!(invalid.to_string().contains("private-payload"));
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(buffer.layer()), || {
+        for source in [missing, invalid] {
+            super::sync::report(&ApiError::PanelDecode {
+                operation: "list",
+                scope: PanelScope::Group,
+                source,
+            });
+        }
+    });
+
+    let logs = buffer.snapshot(None, 10, None, None);
+    assert_eq!(logs.entries.len(), 2);
+    assert_eq!(logs.entries[0].fields["missing_field"], "is_end");
+    for entry in logs.entries {
+        assert_eq!(entry.fields["operation"], "list");
+        assert_eq!(entry.fields["scope"], "group");
+        assert_eq!(entry.fields["category"], "Data");
+        assert!(
+            !entry
+                .fields
+                .values()
+                .any(|value| value.contains("private-payload"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_create_id_is_logged_with_context_and_recovers_by_readback() {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::{Layer as _, filter::LevelFilter, layer::SubscriberExt as _};
+
+    let (api, mock, mut db, _tx, rx) = setup().await;
+    mock.lock().unwrap().fault = Some("missing_created_id");
+    let desired = groups(1);
+    let buffer = crate::logging::live::LogBuffer::default();
+    let subscriber =
+        tracing_subscriber::registry().with(buffer.layer().with_filter(LevelFilter::WARN));
+    reconcile(&api, &mut db, &desired, &rx)
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+
+    let logs = buffer.snapshot(None, 10, None, None);
+    let log = logs
+        .entries
+        .iter()
+        .find(|entry| entry.message == "QQ panel response could not be decoded")
+        .unwrap();
+    assert_eq!(log.fields["operation"], "create");
+    assert_eq!(log.fields["scope"], "group");
+    assert_eq!(log.fields["missing_field"], "panel_id");
+    assert!(db.pending().unwrap().is_none());
+    let owned = db.load().unwrap();
+    assert_eq!(
+        owned.values().next().unwrap().groups,
+        Groups::from(["g0000".into()])
+    );
+    reconcile(&api, &mut db, &desired, &rx).await.unwrap();
+    assert_eq!(mock.lock().unwrap().writes, ["POST"]);
+}
+
+#[tokio::test]
+async fn sparse_panel_responses_allow_creation_and_recheck() {
+    let (api, mock, mut db, _tx, rx) = setup().await;
+    let mut admin = item("admin");
+    admin.only_admin = true;
+    let commands = vec![item("ping"), admin];
+    let d = Desired::from([("g0000".into(), commands.clone())]);
+
+    reconcile(&api, &mut db, &d, &rx).await.unwrap();
+    let owned = db.load().unwrap();
+    assert_eq!(owned.len(), 1);
+    let panel = owned.values().next().unwrap();
+    assert_eq!(panel.id, "p1");
+    assert_eq!(panel.groups, Groups::from(["g0000".into()]));
+    assert_eq!(panel.items, commands);
+    assert!(db.pending().unwrap().is_none());
+    {
+        let mock = mock.lock().unwrap();
+        assert_eq!(
+            mock.listed_scopes,
+            BTreeSet::from(["c2c".into(), "group".into(), "channel".into(), "dm".into()])
+        );
+        assert_eq!(mock.records["p1"]["group_openids"], json!(["g0000"]));
+    }
+
+    reconcile(&api, &mut db, &d, &rx).await.unwrap();
+    assert_eq!(db.load().unwrap(), owned);
+    assert_eq!(mock.lock().unwrap().writes, ["POST"]);
 }
 
 #[tokio::test]

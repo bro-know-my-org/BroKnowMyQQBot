@@ -2740,6 +2740,7 @@ fn map_action_error(error: &ApiError) -> AdapterError {
         | ApiError::DnsNoAddresses
         | ApiError::UploadTimeout
         | ApiError::Decode(_)
+        | ApiError::PanelDecode { .. }
         | ApiError::ResponseTooLarge
         | ApiError::InvalidGuildResourceResponse(_)
         | ApiError::InvalidForumResponse(_)
@@ -3090,6 +3091,7 @@ fn is_fatal_api_error(error: &ApiError) -> bool {
         | ApiError::Platform { .. }
         | ApiError::ResponseTooLarge
         | ApiError::Decode(_)
+        | ApiError::PanelDecode { .. }
         | ApiError::InvalidGuildResourceResponse(_)
         | ApiError::InvalidForumResponse(_)
         | ApiError::InvalidStreamUploadResponse(_) => false,

@@ -347,7 +347,18 @@ async fn apply(
             ) {
                 journal.record_response(None).await?;
             }
-            report(e);
+            if let ApiError::Decode(source) = e {
+                let operation = match step.change {
+                    Change::Create(..) => "create",
+                    Change::Replace(_) => "update",
+                    Change::Add(_) => "target.add",
+                    Change::Remove(_) | Change::Migrate(_) => "target.del",
+                    Change::Delete => "delete",
+                };
+                report_decode(source, Some(operation), Some(PanelScope::Group));
+            } else {
+                report(e);
+            }
             if let Some(delay) = e.retry_after() {
                 tokio::time::sleep(delay).await;
             }
@@ -366,8 +377,38 @@ pub(super) fn report(e: &ApiError) {
             warn!(status = status.as_u16(), ?code, "QQ panel request rejected");
         }
         ApiError::Platform { code, .. } => warn!(code, "QQ panel request rejected"),
+        ApiError::PanelDecode {
+            operation,
+            scope,
+            source,
+        } => report_decode(source, Some(operation), Some(*scope)),
+        ApiError::Decode(source) => report_decode(source, None, None),
         _ => warn!("QQ panel request failed; result unverified"),
     }
+}
+
+fn report_decode(error: &serde_json::Error, operation: Option<&str>, scope: Option<PanelScope>) {
+    // A Serde error can quote remote data. Only log known schema field names.
+    let message = error.to_string();
+    let missing_field = message
+        .strip_prefix("missing field `")
+        .and_then(|message| message.split_once('`'))
+        .and_then(|(field, _)| match field {
+            "desc" | "group_openids" | "is_end" | "name" | "next_cursor" | "only_admin"
+            | "panel" | "panel_id" | "records" | "scope" | "target_type" | "type" | "version" => {
+                Some(field)
+            }
+            _ => None,
+        });
+    warn!(
+        operation,
+        scope = scope.map(PanelScope::as_str),
+        missing_field,
+        category = ?error.classify(),
+        line = error.line(),
+        column = error.column(),
+        "QQ panel response could not be decoded"
+    );
 }
 
 pub(super) async fn reconcile(

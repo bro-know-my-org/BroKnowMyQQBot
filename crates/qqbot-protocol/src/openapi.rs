@@ -144,6 +144,13 @@ pub enum ApiError {
     },
     #[error("QQ OpenAPI response could not be decoded")]
     Decode(#[source] serde_json::Error),
+    #[error("QQ panel {operation} response for scope {scope:?} could not be decoded")]
+    PanelDecode {
+        operation: &'static str,
+        scope: crate::panel::PanelScope,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("QQ OpenAPI response exceeds one MiB")]
     ResponseTooLarge,
     #[error("failed to construct QQ OpenAPI URL: {0}")]
@@ -395,7 +402,10 @@ impl OpenApiClient {
             url.query_pairs_mut()
                 .append_pair("limit", &limit.to_string());
         }
-        self.get_inventory_json(url).await
+        self.get_inventory_json(url)
+            .await
+            .and_then(panel_inventory::validate_page)
+            .map_err(|error| panel_inventory::with_scope(error, "list", request.scope))
     }
 
     async fn get_inventory_json<T: DeserializeOwned>(&self, url: Url) -> Result<T, ApiError> {
